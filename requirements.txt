@@ -1,0 +1,52 @@
+# ============================================================
+# m5-web — requirements.txt
+# Cài đặt: pip install -r requirements.txt
+#
+# Bao gồm tất cả thư viện cho:
+#   - m5-pipeline  (ETL: cleaner, profiler, sampler, splitter,
+#                   calendar_feats, lag)
+#   - backend      (FastAPI server + LightGBM model)
+#
+# Yêu cầu: Python 3.10+
+# ============================================================
+
+
+# ── Web framework ─────────────────────────────────────────────
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9        # form data support cho FastAPI
+
+
+# ── Data validation ───────────────────────────────────────────
+pydantic>=2.7.0
+
+
+# ── Data processing (pipeline + backend dùng chung) ──────────
+pandas>=2.2.0
+numpy>=1.26.0
+pyarrow>=16.0.0                # đọc/ghi .parquet
+
+
+# ── Statistics (profiler.py) ──────────────────────────────────
+scipy>=1.12.0                  # scipy.stats.linregress cho trend_slope
+
+
+# ── Machine Learning ──────────────────────────────────────────
+lightgbm>=4.3.0                # LGBMForecaster — model mặc định
+
+
+# ── Testing (test_data.py) ────────────────────────────────────
+pytest>=7.4.0
+
+
+# ── Notebook (eda.ipynb) ──────────────────────────────────────
+jupyter>=1.0.0
+matplotlib>=3.8.0
+seaborn>=0.13.0
+
+duckdb>=0.10.0
+prophet>=1.1.5               # Prophet forecaster
+tensorflow>=2.15.0           # LSTM forecaster
+statsmodels>=0.14.0          # ARIMA forecaster
+scikit-learn>=1.4.0          # utilities cho sampling/metrics
+
