@@ -1,13 +1,15 @@
 import { useEffect, useState, useCallback } from 'react'
-import { BarChart3, Play, RefreshCw, AlertTriangle, Database } from 'lucide-react'
+import { BarChart3, Play, RefreshCw, AlertTriangle, Database, Sparkles } from 'lucide-react'
 import {
   getBenchmarkSummary, runBenchmark,
   getStorageBenchmark, runStorageBenchmark,
+  getAllBestParams, runTuning,
 } from '../api/client'
 
 // ── Bảng so sánh model (accuracy + CPU/RAM/thời gian) ──────────────────────────
 function ModelSummaryTable({ rows }) {
   if (!rows?.length) return null
+  const hasWrmsse = rows.some(r => r.wrmsse != null)
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-left border-collapse text-sm">
@@ -16,6 +18,11 @@ function ModelSummaryTable({ rows }) {
             <th className="p-3 rounded-l">Model</th>
             <th className="p-3 text-right">MAE</th>
             <th className="p-3 text-right">RMSE</th>
+            {hasWrmsse && (
+              <th className="p-3 text-right" title="RMSSE có trọng số doanh thu (xấp xỉ Level-12 M5)">
+                WRMSSE
+              </th>
+            )}
             <th className="p-3 text-right">Train time (s)</th>
             <th className="p-3 text-right">CPU user (s)</th>
             <th className="p-3 text-right">CPU system (s)</th>
@@ -28,6 +35,11 @@ function ModelSummaryTable({ rows }) {
               <td className="p-3 font-semibold text-blue-400 uppercase">{row.model}</td>
               <td className="p-3 text-right text-gray-200 font-mono">{row.mae ?? '—'}</td>
               <td className="p-3 text-right text-gray-200 font-mono">{row.rmse ?? '—'}</td>
+              {hasWrmsse && (
+                <td className="p-3 text-right text-emerald-400 font-mono font-semibold">
+                  {row.wrmsse ?? '—'}
+                </td>
+              )}
               <td className="p-3 text-right text-amber-400 font-mono">{row.train_time_sec ?? '—'}</td>
               <td className="p-3 text-right text-purple-400 font-mono">{row.cpu_user_sec ?? '—'}</td>
               <td className="p-3 text-right text-purple-300 font-mono">{row.cpu_system_sec ?? '—'}</td>
@@ -36,6 +48,12 @@ function ModelSummaryTable({ rows }) {
           ))}
         </tbody>
       </table>
+      {!hasWrmsse && (
+        <p className="text-gray-500 text-xs mt-2">
+          ⚠ Chưa có cột WRMSSE — hãy chạy lại "Automation Test" (bản benchmark mới ghi
+          thêm rmsse/weight cần thiết để tính WRMSSE).
+        </p>
+      )}
     </div>
   )
 }
@@ -67,20 +85,131 @@ function StorageTable({ rows }) {
   )
 }
 
+// ── Bảng tham số tối ưu (Optuna) theo model ─────────────────────────────────────
+// Card cho model KHÔNG có bucket (ARIMA/LSTM) — 1 bộ tham số dùng chung
+function FlatParamsCard({ modelId, entry }) {
+  return (
+    <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-3">
+      <div className="flex items-center justify-between flex-wrap gap-2 mb-1.5">
+        <span className="text-blue-400 font-semibold uppercase text-sm">{modelId}</span>
+        {entry.wrmsse != null
+          ? <span className="text-emerald-400 font-mono text-xs">
+              WRMSSE = {entry.wrmsse} ({entry.n_trials} trials, {entry.n_series ?? '?'}×{entry.n_folds ?? '?'})
+            </span>
+          : <span className="text-amber-400 text-xs">{entry.note ?? 'Không có kết quả'}</span>
+        }
+      </div>
+      {entry.params && Object.keys(entry.params).length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {Object.entries(entry.params).map(([k, v]) => (
+            <span key={k} className="bg-gray-900 border border-gray-700 rounded px-2 py-0.5
+                                      text-xs text-gray-300 font-mono">
+              {k}: <span className="text-white">{String(v)}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {entry.tuned_at && (
+        <p className="text-gray-600 text-xs mt-1.5">Tune lúc: {entry.tuned_at}</p>
+      )}
+    </div>
+  )
+}
+
+// Card cho model CÓ bucket (LightGBM: near/mid/far) — mỗi bucket 1 bộ tham số riêng
+function BucketParamsCard({ modelId, entry }) {
+  const bucketOverrides = entry.bucket_overrides ?? {}
+  const labels = Object.keys(bucketOverrides)
+
+  return (
+    <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-3">
+      <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+        <span className="text-blue-400 font-semibold uppercase text-sm">{modelId}</span>
+        <span className="text-gray-500 text-xs">
+          Tune riêng {labels.length} bucket · {entry.n_series ?? '?'} series × {entry.n_folds ?? '?'} fold
+        </span>
+      </div>
+
+      {!labels.length && (
+        <p className="text-amber-400 text-xs">Chưa có bucket nào được tune thành công.</p>
+      )}
+
+      <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${labels.length || 1}, minmax(0,1fr))` }}>
+        {labels.map(label => {
+          const bucket = bucketOverrides[label] ?? {}
+          return (
+            <div key={label} className="bg-gray-900/60 border border-gray-700 rounded-lg p-2.5">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-amber-400 text-xs font-semibold uppercase">
+                  {label} {bucket.range ? `(${bucket.range})` : ''}
+                </span>
+                {bucket.wrmsse != null
+                  ? <span className="text-emerald-400 font-mono text-xs">
+                      WRMSSE={bucket.wrmsse} ({bucket.n_trials}tr)
+                    </span>
+                  : <span className="text-amber-400 text-xs">{bucket.note ?? 'Không có kết quả'}</span>
+                }
+              </div>
+              {bucket.params && Object.keys(bucket.params).length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {Object.entries(bucket.params).map(([k, v]) => (
+                    <span key={k} className="bg-gray-950 border border-gray-800 rounded px-1.5 py-0.5
+                                              text-xs text-gray-300 font-mono">
+                      {k}: <span className="text-white">{String(v)}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {entry.tuned_at && (
+        <p className="text-gray-600 text-xs mt-2">Tune lúc: {entry.tuned_at}</p>
+      )}
+    </div>
+  )
+}
+
+function BestParamsTable({ bestParams }) {
+  const entries = Object.entries(bestParams ?? {})
+  if (!entries.length) {
+    return (
+      <p className="text-gray-500 text-sm">
+        Chưa có model nào được tune — nhấn "Chạy Optuna Tuning" bên dưới.
+      </p>
+    )
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      {entries.map(([modelId, entry]) => (
+        entry.mode === "per_bucket"
+          ? <BucketParamsCard key={modelId} modelId={modelId} entry={entry} />
+          : <FlatParamsCard   key={modelId} modelId={modelId} entry={entry} />
+      ))}
+    </div>
+  )
+}
+
 export default function BenchmarkDashboard() {
-  const [summary, setSummary]   = useState([])
-  const [storage, setStorage]   = useState([])
-  const [loading, setLoading]   = useState(true)
-  const [running, setRunning]   = useState(false)
-  const [error,   setError]     = useState(null)
+  const [summary,     setSummary]     = useState([])
+  const [storage,     setStorage]     = useState([])
+  const [bestParams,  setBestParams]  = useState({})
+  const [loading,     setLoading]     = useState(true)
+  const [running,     setRunning]     = useState(false)
+  const [tuning,      setTuning]      = useState(false)
+  const [paramMode,   setParamMode]   = useState('manual')
+  const [error,       setError]       = useState(null)
 
   const loadAll = useCallback(() => {
     setLoading(true)
     setError(null)
-    Promise.allSettled([getBenchmarkSummary(), getStorageBenchmark()])
-      .then(([sumRes, stoRes]) => {
+    Promise.allSettled([getBenchmarkSummary(), getStorageBenchmark(), getAllBestParams()])
+      .then(([sumRes, stoRes, bestRes]) => {
         setSummary(sumRes.status === 'fulfilled' ? sumRes.value : [])
         setStorage(stoRes.status === 'fulfilled' ? stoRes.value : [])
+        setBestParams(bestRes.status === 'fulfilled' ? bestRes.value : {})
         if (sumRes.status === 'rejected' && stoRes.status === 'rejected') {
           setError('Chưa có dữ liệu benchmark. Nhấn "Chạy Automation Test" để bắt đầu.')
         }
@@ -93,7 +222,7 @@ export default function BenchmarkDashboard() {
   async function handleRunModelBenchmark() {
     setRunning(true)
     try {
-      await runBenchmark(false) 
+      await runBenchmark(false, paramMode)
       // Script chạy bất đồng bộ (Popen) — chờ rồi reload kết quả
       let attempts = 0
       const poll = setInterval(() => {
@@ -119,8 +248,25 @@ export default function BenchmarkDashboard() {
     }
   }
 
+  async function handleRunTuning() {
+    setTuning(true)
+    try {
+      await runTuning({ n_trials: 20, n_series: 10, n_folds: 2 })
+      // Optuna tuning chạy nền — thường lâu hơn benchmark thường, poll lâu hơn
+      let attempts = 0
+      const poll = setInterval(() => {
+        loadAll()
+        if (++attempts >= 20) clearInterval(poll)
+      }, 30000)
+    } catch (e) {
+      setError(e.response?.data?.detail ?? e.message)
+    } finally {
+      setTimeout(() => setTuning(false), 10000)
+    }
+  }
+
   return (
-    <div className="mt-6">
+    <div className="mt-6 flex flex-col gap-4">
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
         <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
           <div className="flex items-center gap-2">
@@ -129,7 +275,26 @@ export default function BenchmarkDashboard() {
               Benchmark — ARIMA vs LightGBM vs LSTM
             </h2>
           </div>
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Chọn param_mode cho lần benchmark tiếp theo */}
+            <div className="flex bg-gray-800 border border-gray-700 rounded-lg p-0.5 text-xs">
+              <button
+                onClick={() => setParamMode('manual')}
+                className={`px-2.5 py-1.5 rounded-md transition-colors ${
+                  paramMode === 'manual' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                Mặc định
+              </button>
+              <button
+                onClick={() => setParamMode('optimal')}
+                className={`px-2.5 py-1.5 rounded-md transition-colors ${
+                  paramMode === 'optimal' ? 'bg-emerald-600 text-white' : 'text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                Tối ưu
+              </button>
+            </div>
             <button
               onClick={loadAll}
               disabled={loading}
@@ -166,8 +331,36 @@ export default function BenchmarkDashboard() {
         }
       </div>
 
+      {/* Optuna hyperparameter tuning — tìm tham số tối ưu cho mỗi model */}
+      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
+        <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-5 h-5 text-emerald-400" />
+            <h2 className="text-white font-bold text-lg">
+              Optuna Tuning — Tìm tham số tối ưu (theo WRMSSE)
+            </h2>
+          </div>
+          <button
+            onClick={handleRunTuning}
+            disabled={tuning}
+            className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
+                       bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-800
+                       disabled:text-gray-500 text-white font-medium"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {tuning ? 'Đang tune...' : 'Chạy Optuna Tuning'}
+          </button>
+        </div>
+        <p className="text-gray-500 text-xs mb-3">
+          Chạy nền, tìm bộ tham số tốt nhất cho từng model (20 trials × 10 series × 2 folds
+          mặc định). Sau khi xong, có thể dùng ở trang Forecast bằng cách chọn
+          "Tham số tối ưu".
+        </p>
+        {!loading && <BestParamsTable bestParams={bestParams} />}
+      </div>
+
       {/* Storage engine comparison — NoSQL/SQL optimization */}
-      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 mt-4">
+      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
         <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
           <div className="flex items-center gap-2">
             <Database className="w-5 h-5 text-emerald-400" />

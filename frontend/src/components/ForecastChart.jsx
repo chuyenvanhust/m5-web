@@ -2,7 +2,7 @@ import {
   ComposedChart, Line, Bar, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer, ReferenceLine
 } from 'recharts'
-import { TrendingUp, AlertCircle } from 'lucide-react'
+import { TrendingUp, AlertCircle, Sparkles, SlidersHorizontal, AlertTriangle, BarChart2, Info } from 'lucide-react'
 
 // ── Tooltip tuỳ chỉnh ─────────────────────────────────────────────────────────
 function CustomTooltip({ active, payload, label }) {
@@ -23,6 +23,34 @@ function CustomTooltip({ active, payload, label }) {
   )
 }
 
+// ── Banner chế độ tham số (manual / optimal + fallback note) ───────────────────
+function ParamModeBanner({ paramModeUsed, paramNote }) {
+  if (!paramModeUsed) return null
+
+  if (paramNote) {
+    // Có fallback (vd yêu cầu optimal nhưng model chưa tune)
+    return (
+      <div className="flex items-center gap-2 bg-amber-900/20 border border-amber-700/40
+                      text-amber-300 text-xs px-3 py-2 rounded-lg">
+        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+        {paramNote}
+      </div>
+    )
+  }
+
+  const isOptimal = paramModeUsed === 'optimal'
+  return (
+    <div className={`flex items-center gap-1.5 w-fit text-xs px-3 py-1.5 rounded-full border ${
+      isOptimal
+        ? 'bg-emerald-900/30 border-emerald-700/50 text-emerald-400'
+        : 'bg-gray-800 border-gray-700 text-gray-400'
+    }`}>
+      {isOptimal ? <Sparkles className="w-3 h-3" /> : <SlidersHorizontal className="w-3 h-3" />}
+      {isOptimal ? 'Dùng tham số tối ưu (Optuna)' : 'Dùng tham số tự chỉnh'}
+    </div>
+  )
+}
+
 // ── Metrics card ──────────────────────────────────────────────────────────────
 function MetricsBar({ metrics, modelName }) {
   if (!metrics || Object.keys(metrics).length === 0) return null
@@ -33,7 +61,16 @@ function MetricsBar({ metrics, modelName }) {
       key: 'rmsse', label: 'RMSSE',
       help: 'Root Mean Squared Scaled Error (M5 official metric). <1.0 = tốt hơn naive forecast. Không bị ảnh hưởng bởi zeros.',
     },
+    {
+      key: 'wrmsse', label: 'WRMSSE',
+      help: 'RMSSE có trọng số doanh thu (xấp xỉ Level-12 của M5). Với 1 series, giá trị TRÙNG với RMSSE — trọng số chỉ phân biệt được khi so sánh nhiều series cùng lúc (xem trang Benchmark).',
+    },
     { key: 'mape',  label: 'MAPE',  help: 'Mean Absolute Percentage Error — ⚠ Không đáng tin trên series có nhiều giá trị 0', suffix: '%' },
+    {
+      key: 'revenue_weight_pct', label: 'Tỷ trọng DT',
+      help: 'Doanh thu (sales × sell_price) của series này trong 28 ngày cuối trước train_end, so với TOÀN BỘ doanh thu công ty cùng kỳ.',
+      suffix: '%',
+    },
   ]
   return (
     <div className="flex gap-3 mb-4 flex-wrap">
@@ -42,9 +79,9 @@ function MetricsBar({ metrics, modelName }) {
              className="bg-gray-800 border border-gray-700 rounded-lg px-4 py-2.5 flex-1 min-w-[100px]">
           <div className="text-gray-400 text-xs mb-1">{m.label}</div>
           <div className="text-white font-mono font-bold text-lg">
-            {m.key === 'mape'  ? metrics[m.key]?.toFixed(1)
-           : m.key === 'rmsse' ? metrics[m.key]?.toFixed(4)
-           :                     metrics[m.key]?.toFixed(3)}
+            {m.key === 'mape' || m.key === 'revenue_weight_pct' ? metrics[m.key]?.toFixed(1)
+           : m.key === 'rmsse' || m.key === 'wrmsse'             ? metrics[m.key]?.toFixed(4)
+           :                                                       metrics[m.key]?.toFixed(3)}
             {m.suffix && <span className="text-sm ml-0.5">{m.suffix}</span>}
           </div>
           <div className="text-gray-500 text-xs">{m.help}</div>
@@ -63,7 +100,8 @@ export default function ForecastChart({ data }) {
   if (!data) return null
 
   const { history, forecast, actual, metrics, model_name,
-          item_id, store_id } = data
+          item_id, store_id, param_mode_used, param_note,
+          feature_importance } = data
 
   // Merge tất cả data points vào 1 array cho chart
   const chartData = [
@@ -85,7 +123,7 @@ export default function ForecastChart({ data }) {
     <div className="flex flex-col gap-4 h-full">
 
       {/* Header */}
-      <div className="flex items-start justify-between">
+      <div className="flex items-start justify-between flex-wrap gap-2">
         <div>
           <div className="flex items-center gap-2 mb-1">
             <TrendingUp className="w-5 h-5 text-blue-400" />
@@ -99,13 +137,16 @@ export default function ForecastChart({ data }) {
             <span className="text-gray-400">{forecast.length} ngày dự báo</span>
           </p>
         </div>
-        {actual?.length > 0 && (
-          <div className="flex items-center gap-1.5 bg-green-900/30 border border-green-700/50
-                          text-green-400 text-xs px-3 py-1.5 rounded-full">
-            <div className="w-1.5 h-1.5 bg-green-400 rounded-full" />
-            Có actual để so sánh
-          </div>
-        )}
+        <div className="flex items-center gap-2 flex-wrap">
+          <ParamModeBanner paramModeUsed={param_mode_used} paramNote={param_note} />
+          {actual?.length > 0 && (
+            <div className="flex items-center gap-1.5 bg-green-900/30 border border-green-700/50
+                            text-green-400 text-xs px-3 py-1.5 rounded-full">
+              <div className="w-1.5 h-1.5 bg-green-400 rounded-full" />
+              Có actual để so sánh
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Metrics */}
@@ -184,8 +225,83 @@ export default function ForecastChart({ data }) {
         </ResponsiveContainer>
       </div>
 
+      {/* Feature importance (chỉ hiện nếu model hỗ trợ, vd LightGBM) */}
+      <FeatureImportancePanel featureImportance={feature_importance} />
+
       {/* Bảng chi tiết forecast */}
       <ForecastTable forecast={forecast} actual={actual} />
+    </div>
+  )
+}
+
+// ── Feature importance panel — mức độ quan trọng + mô tả chức năng feature ──────
+function FeatureImportancePanel({ featureImportance }) {
+  const overall = featureImportance?.overall
+  if (!overall?.length) return null   // model không hỗ trợ (vd ARIMA/LSTM) → ẩn hẳn
+
+  const byBucket = featureImportance?.by_bucket ?? {}
+  const bucketKeys = Object.keys(byBucket)
+  const maxPct = Math.max(...overall.map(r => r.importance_pct), 1)
+
+  return (
+    <div className="bg-gray-900 rounded-xl border border-gray-800 overflow-hidden">
+      <div className="px-4 py-3 border-b border-gray-800 flex items-center gap-2">
+        <BarChart2 className="w-4 h-4 text-blue-400" />
+        <h3 className="text-gray-300 text-sm font-semibold">
+          Feature Importance
+        </h3>
+        <span className="text-gray-500 text-xs">
+          (top {overall.length}, gộp trung bình % qua {bucketKeys.length || 1} horizon-bucket)
+        </span>
+      </div>
+
+      <div className="p-4 flex flex-col gap-2.5">
+        {overall.map(row => (
+          <div key={row.feature} className="group relative">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-gray-200 text-xs font-mono">{row.feature}</span>
+              <span className="text-blue-400 text-xs font-mono font-semibold">
+                {row.importance_pct.toFixed(1)}%
+              </span>
+            </div>
+            <div className="w-full h-2 bg-gray-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-blue-600 to-blue-400 rounded-full"
+                style={{ width: `${(row.importance_pct / maxPct) * 100}%` }}
+              />
+            </div>
+            {row.description && (
+              <p className="text-gray-500 text-xs mt-1 flex items-start gap-1">
+                <Info className="w-3 h-3 flex-shrink-0 mt-0.5" />
+                {row.description}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {bucketKeys.length > 1 && (
+        <div className="px-4 pb-4 pt-1 border-t border-gray-800">
+          <p className="text-gray-500 text-xs mb-2">
+            Chi tiết theo horizon bucket (direct-like — mỗi bucket 1 model riêng):
+          </p>
+          <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${bucketKeys.length}, minmax(0,1fr))` }}>
+            {bucketKeys.map(bucket => (
+              <div key={bucket} className="bg-gray-800/50 rounded-lg p-2.5">
+                <p className="text-amber-400 text-xs font-semibold mb-1.5">
+                  Ngày {bucket}
+                </p>
+                {byBucket[bucket].slice(0, 5).map(row => (
+                  <div key={row.feature} className="flex justify-between text-xs mb-0.5">
+                    <span className="text-gray-400 font-mono truncate">{row.feature}</span>
+                    <span className="text-gray-300 font-mono ml-1">{row.importance_pct.toFixed(1)}%</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

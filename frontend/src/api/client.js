@@ -32,6 +32,7 @@ export const getDateRange = () =>
 export const getModels = () =>
   api.get('/forecast/models').then(r => r.data.models)
 
+// payload có thể có thêm { param_mode: 'manual' | 'optimal' }
 export const runForecast = (payload) =>
   api.post('/forecast/run', payload).then(r => r.data)
 
@@ -43,11 +44,28 @@ export const getBenchmarkSummary = () =>
 export const getBenchmarkResults = () =>
   api.get('/benchmark/results').then(r => r.data)
 
-export const runBenchmark = (quick = true) =>
-  api.post('/benchmark/run', { quick }).then(r => r.data)
+// quick: bool, paramMode: 'manual' | 'optimal'
+export const runBenchmark = (quick = true, paramMode = 'manual') =>
+  api.post('/benchmark/run', { quick, param_mode: paramMode }).then(r => r.data)
 
 export const getStorageBenchmark = () =>
   api.get('/benchmark/storage').then(r => r.data)
 
 export const runStorageBenchmark = () =>
   api.post('/benchmark/storage/run').then(r => r.data)
+
+// ── Optuna hyperparameter tuning ────────────────────────────────────────────────
+
+// Trả về null (thay vì throw) nếu model chưa được tune — tiện dùng trực tiếp
+// trong ForecastPage mà không cần try/catch ở nơi gọi.
+export const getBestParams = (modelId) =>
+  api.get(`/benchmark/best-params/${modelId}`)
+    .then(r => r.data)
+    .catch(() => null)
+
+export const getAllBestParams = () =>
+  api.get('/benchmark/best-params').then(r => r.data).catch(() => ({}))
+
+// options: { models?: string[], n_trials?: number, n_series?: number, n_folds?: number }
+export const runTuning = (options = {}) =>
+  api.post('/benchmark/tune', options).then(r => r.data)

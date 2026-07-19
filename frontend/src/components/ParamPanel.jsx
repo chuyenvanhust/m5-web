@@ -1,6 +1,9 @@
-import { Info } from 'lucide-react'
+import { Info, Lock } from 'lucide-react'
 
-export default function ParamPanel({ schema, values, onChange }) {
+// `readOnlyKeys`: danh sách key bị khoá (không cho sửa) — dùng khi
+// param_mode = "optimal": các tham số đến từ Optuna tuning bị khoá, chỉ
+// "horizon" (không nằm trong không gian tối ưu) vẫn cho phép chỉnh.
+export default function ParamPanel({ schema, values, onChange, readOnlyKeys = [] }) {
   if (!schema || Object.keys(schema).length === 0) return null
 
   function update(key, value) {
@@ -14,19 +17,30 @@ export default function ParamPanel({ schema, values, onChange }) {
     onChange(defaults)
   }
 
+  const isLocked = readOnlyKeys.length > 0
+
   return (
     <div className="flex flex-col gap-2">
       <div className="flex justify-between items-center">
         <h3 className="text-white font-semibold text-sm uppercase tracking-wider">
           Parameters
         </h3>
-        <button
-          onClick={reset}
-          className="text-xs text-gray-400 hover:text-gray-200 transition-colors"
-        >
-          Reset
-        </button>
+        {!isLocked && (
+          <button
+            onClick={reset}
+            className="text-xs text-gray-400 hover:text-gray-200 transition-colors"
+          >
+            Reset
+          </button>
+        )}
       </div>
+
+      {isLocked && (
+        <p className="text-amber-400/80 text-xs flex items-center gap-1.5 -mt-1 mb-1">
+          <Lock className="w-3 h-3 flex-shrink-0" />
+          Đang dùng tham số tối ưu (Optuna) — chỉ Horizon có thể chỉnh
+        </p>
+      )}
 
       {Object.entries(schema).map(([key, meta]) => (
         <ParamField
@@ -35,19 +49,25 @@ export default function ParamPanel({ schema, values, onChange }) {
           meta={meta}
           value={values[key] ?? meta.default}
           onChange={val => update(key, val)}
+          readOnly={readOnlyKeys.includes(key)}
         />
       ))}
     </div>
   )
 }
 
-function ParamField({ paramKey, meta, value, onChange }) {
+function ParamField({ paramKey, meta, value, onChange, readOnly }) {
   const { type, label, help, min, max, step, options } = meta
 
   return (
-    <div className="bg-gray-800 rounded px-3 py-2 border border-gray-700">
+    <div className={`bg-gray-800 rounded px-3 py-2 border border-gray-700 ${
+      readOnly ? 'opacity-60' : ''
+    }`}>
       <div className="flex justify-between items-center mb-1">
-        <label className="text-gray-300 text-xs font-medium">{label}</label>
+        <label className="text-gray-300 text-xs font-medium flex items-center gap-1">
+          {label}
+          {readOnly && <Lock className="w-2.5 h-2.5 text-amber-400" />}
+        </label>
         <div className="flex items-center gap-1.5">
           {help && (
             <div className="group relative">
@@ -60,7 +80,7 @@ function ParamField({ paramKey, meta, value, onChange }) {
             </div>
           )}
           <span className="text-blue-400 text-xs font-mono min-w-[40px] text-right">
-            {type === 'float' ? Number(value).toFixed(3) : value}
+            {type === 'float' ? Number(value).toFixed(3) : String(value)}
           </span>
         </div>
       </div>
@@ -72,11 +92,13 @@ function ParamField({ paramKey, meta, value, onChange }) {
             min={min} max={max}
             step={type === 'float' ? (step ?? 0.001) : 1}
             value={value}
+            disabled={readOnly}
             onChange={e => onChange(
               type === 'float' ? parseFloat(e.target.value) : parseInt(e.target.value)
             )}
-            className="w-full h-1.5 bg-gray-600 rounded appearance-none cursor-pointer
-                       accent-blue-500"
+            className={`w-full h-1.5 bg-gray-600 rounded appearance-none accent-blue-500 ${
+              readOnly ? 'cursor-not-allowed' : 'cursor-pointer'
+            }`}
           />
           <div className="flex justify-between text-gray-500 text-xs mt-0.5">
             <span>{min}</span>
@@ -88,9 +110,11 @@ function ParamField({ paramKey, meta, value, onChange }) {
       {type === 'select' && (
         <select
           value={value}
+          disabled={readOnly}
           onChange={e => onChange(e.target.value)}
           className="w-full bg-gray-700 text-gray-200 text-xs rounded px-2 py-1
-                     border border-gray-600 focus:outline-none focus:border-blue-500"
+                     border border-gray-600 focus:outline-none focus:border-blue-500
+                     disabled:cursor-not-allowed"
         >
           {(options ?? []).map(opt => (
             <option key={opt} value={opt}>{opt}</option>
@@ -99,12 +123,12 @@ function ParamField({ paramKey, meta, value, onChange }) {
       )}
 
       {type === 'bool' && (
-        <label className="flex items-center gap-2 cursor-pointer">
+        <label className={`flex items-center gap-2 ${readOnly ? '' : 'cursor-pointer'}`}>
           <div
-            onClick={() => onChange(!value)}
+            onClick={() => !readOnly && onChange(!value)}
             className={`w-8 h-4 rounded-full transition-colors ${
               value ? 'bg-blue-500' : 'bg-gray-600'
-            } relative`}
+            } relative ${readOnly ? 'cursor-not-allowed' : ''}`}
           >
             <div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full
                              transition-transform ${

@@ -3,8 +3,39 @@ import SeriesSelector from '../components/SeriesSelector'
 import ModelSelector  from '../components/ModelSelector'
 import ParamPanel     from '../components/ParamPanel'
 import ForecastChart  from '../components/ForecastChart'
-import { runForecast, getDateRange } from '../api/client'
-import { Play, AlertCircle, Info } from 'lucide-react'
+import { runForecast, getDateRange, getBestParams } from '../api/client'
+import { Play, AlertCircle, Info, Sparkles, SlidersHorizontal } from 'lucide-react'
+
+// ── Tóm tắt tham số theo bucket (khi optimal + model có bucket, vd LightGBM) ────
+// KHÔNG dùng ParamPanel (1 slider = 1 giá trị) ở đây vì mỗi bucket near/mid/far
+// dùng bộ tham số RIÊNG — hiển thị chung 1 giá trị khoá sẽ gây hiểu nhầm.
+function BucketParamsSummary({ bucketOverrides }) {
+  const entries = Object.entries(bucketOverrides ?? {})
+  if (!entries.length) return null
+
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="text-white font-semibold text-sm uppercase tracking-wider">
+        Tham số theo bucket
+      </h3>
+      {entries.map(([label, bucket]) => (
+        <div key={label} className="bg-gray-800 rounded-lg px-3 py-2 border border-gray-700">
+          <p className="text-amber-400 text-xs font-semibold uppercase mb-1">
+            {label}{bucket.range ? ` (${bucket.range} ngày)` : ''}
+          </p>
+          <div className="flex flex-wrap gap-1">
+            {Object.entries(bucket.params ?? {}).map(([k, v]) => (
+              <span key={k} className="bg-gray-900 border border-gray-700 rounded px-1.5 py-0.5
+                                        text-xs text-gray-300 font-mono">
+                {k}: <span className="text-white">{String(v)}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
 
 // ── Empty state ────────────────────────────────────────────────────────────────
 function EmptyState() {
@@ -27,7 +58,7 @@ function EmptyState() {
         <p>1. Nhập item_id vào ô tìm kiếm (vd: FOODS_1_001)</p>
         <p>2. Chọn store từ dropdown kết quả</p>
         <p>3. Chọn model dự báo (LightGBM mặc định)</p>
-        <p>4. Điều chỉnh parameters nếu cần</p>
+        <p>4. Chọn "Tự điều chỉnh" hoặc "Tham số tối ưu" (Optuna)</p>
         <p>5. Nhấn <strong className="text-white">Run Forecast</strong></p>
       </div>
     </div>
@@ -101,16 +132,125 @@ function TrainEndSelector({ value, onChange, dateRange }) {
   )
 }
 
+// ── Param mode toggle (manual vs optimal) ───────────────────────────────────────
+function ParamModeToggle({ mode, onChange, optimalMeta, optimalLoading }) {
+  const isBucketed  = optimalMeta?.mode === 'per_bucket'
+  const bucketList  = isBucketed ? Object.entries(optimalMeta.bucket_overrides ?? {}) : []
+  const bucketValid = bucketList.filter(([, b]) => b.wrmsse != null)
+
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="text-white font-semibold text-sm uppercase tracking-wider">
+        Chế độ tham số
+      </h3>
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          onClick={() => onChange('manual')}
+          className={`flex items-center justify-center gap-1.5 text-xs py-2 px-2 rounded
+                      border transition-colors ${
+            mode === 'manual'
+              ? 'bg-blue-600 border-blue-500 text-white'
+              : 'bg-gray-800 border-gray-700 text-gray-300 hover:bg-gray-700'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          Tự điều chỉnh
+        </button>
+        <button
+          onClick={() => onChange('optimal')}
+          className={`flex items-center justify-center gap-1.5 text-xs py-2 px-2 rounded
+                      border transition-colors ${
+            mode === 'optimal'
+              ? 'bg-emerald-600 border-emerald-500 text-white'
+              : 'bg-gray-800 border-gray-700 text-gray-300 hover:bg-gray-700'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          Tham số tối ưu
+        </button>
+      </div>
+
+      {mode === 'optimal' && (
+        <div className="bg-gray-800/70 border border-gray-700 rounded-lg p-2.5 text-xs">
+          {optimalLoading && (
+            <p className="text-gray-400">⏳ Đang tải tham số tối ưu...</p>
+          )}
+
+          {/* Model có bucket (LightGBM) — đã tune riêng near/mid/far */}
+          {!optimalLoading && isBucketed && bucketValid.length > 0 && (
+            <>
+              <p className="text-emerald-400 font-medium mb-1">
+                ✓ Đã tune riêng {bucketValid.length} bucket (Optuna)
+              </p>
+              <div className="flex flex-col gap-0.5">
+                {bucketList.map(([label, b]) => (
+                  <p key={label} className="text-gray-400 flex justify-between">
+                    <span className="uppercase text-gray-300">{label}{b.range ? ` (${b.range})` : ''}</span>
+                    <span className={b.wrmsse != null ? 'text-emerald-400 font-mono' : 'text-amber-400'}>
+                      {b.wrmsse != null ? `WRMSSE=${b.wrmsse}` : 'lỗi'}
+                    </span>
+                  </p>
+                ))}
+              </div>
+              <p className="text-gray-500 mt-1">
+                {optimalMeta.n_series ?? '?'} series × {optimalMeta.n_folds ?? '?'} fold
+              </p>
+            </>
+          )}
+
+          {/* Model có bucket nhưng KHÔNG bucket nào thành công */}
+          {!optimalLoading && isBucketed && bucketValid.length === 0 && (
+            <p className="text-amber-400">
+              ⚠ Đã tune nhưng không bucket nào có kết quả hợp lệ. Đang dùng tham số mặc định.
+            </p>
+          )}
+
+          {/* Model KHÔNG có bucket (ARIMA/LSTM) — 1 bộ tham số dùng chung */}
+          {!optimalLoading && !isBucketed && optimalMeta && optimalMeta.wrmsse != null && (
+            <>
+              <p className="text-emerald-400 font-medium">
+                ✓ Đã tune (Optuna) — WRMSSE = {optimalMeta.wrmsse.toFixed(4)}
+              </p>
+              <p className="text-gray-500 mt-0.5">
+                {optimalMeta.n_trials} trials · {optimalMeta.n_series ?? '?'} series
+                {' × '}{optimalMeta.n_folds ?? '?'} folds
+              </p>
+            </>
+          )}
+
+          {/* Model KHÔNG có bucket và KHÔNG có wrmsse — vd ARIMA không có tham số tunable */}
+          {!optimalLoading && !isBucketed && optimalMeta && optimalMeta.wrmsse == null && (
+            <p className="text-amber-400">
+              ⚠ {optimalMeta.note || 'Model này không có tham số tunable.'}
+            </p>
+          )}
+
+          {/* Chưa từng tune model này */}
+          {!optimalLoading && !optimalMeta && (
+            <p className="text-amber-400">
+              ⚠ Chưa tune model này — hãy chạy Optuna tuning ở trang Benchmark.
+              Sẽ tự dùng tham số mặc định.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Forecast page ─────────────────────────────────────────────────────────────
 export default function ForecastPage() {
-  const [series,    setSeries]    = useState(null)
-  const [model,     setModel]     = useState(null)
-  const [params,    setParams]    = useState({})
-  const [trainEnd,  setTrainEnd]  = useState('2016-03-01')
-  const [dateRange, setDateRange] = useState(null)
-  const [result,    setResult]    = useState(null)
-  const [loading,   setLoading]   = useState(false)
-  const [error,     setError]     = useState(null)
+  const [series,       setSeries]       = useState(null)
+  const [model,        setModel]        = useState(null)
+  const [params,       setParams]       = useState({})
+  const [paramMode,    setParamMode]    = useState('manual')
+  const [optimalMeta,  setOptimalMeta]  = useState(null)
+  const [optimalLoading, setOptimalLoading] = useState(false)
+  const [trainEnd,     setTrainEnd]     = useState('2016-03-01')
+  const [dateRange,    setDateRange]    = useState(null)
+  const [result,       setResult]       = useState(null)
+  const [loading,      setLoading]      = useState(false)
+  const [error,        setError]        = useState(null)
 
   useEffect(() => {
     getDateRange().then(setDateRange).catch(() => {})
@@ -122,6 +262,40 @@ export default function ForecastPage() {
       Object.entries(m.params).map(([k, v]) => [k, v.default])
     )
     setParams(defaults)
+    setParamMode('manual')
+    setOptimalMeta(null)
+  }
+
+  // Khi chuyển sang "Tham số tối ưu" (hoặc đổi model trong khi đang ở chế
+  // độ này) → gọi best-params/{model_id}, merge vào params (giữ nguyên
+  // horizon người dùng đã chọn vì horizon không nằm trong không gian tuning).
+  useEffect(() => {
+    if (paramMode !== 'optimal' || !model) return
+
+    let cancelled = false
+    setOptimalLoading(true)
+
+    getBestParams(model.id).then(entry => {
+      if (cancelled) return
+      setOptimalMeta(entry)
+      if (entry?.params) {
+        setParams(prev => ({ ...prev, ...entry.params }))
+      }
+    }).finally(() => {
+      if (!cancelled) setOptimalLoading(false)
+    })
+
+    return () => { cancelled = true }
+  }, [paramMode, model])
+
+  function handleParamModeChange(newMode) {
+    setParamMode(newMode)
+    if (newMode === 'manual' && model) {
+      const defaults = Object.fromEntries(
+        Object.entries(model.params).map(([k, v]) => [k, v.default])
+      )
+      setParams(defaults)
+    }
   }
 
   async function handleRun() {
@@ -132,11 +306,12 @@ export default function ForecastPage() {
 
     try {
       const res = await runForecast({
-        item_id:   series.item_id,
-        store_id:  series.store_id,
-        model_id:  model.id,
-        train_end: trainEnd,
+        item_id:    series.item_id,
+        store_id:   series.store_id,
+        model_id:   model.id,
+        train_end:  trainEnd,
         params,
+        param_mode: paramMode,
       })
       setResult(res)
     } catch (e) {
@@ -148,6 +323,12 @@ export default function ForecastPage() {
   }
 
   const canRun = series && model && !loading
+
+  // Khi ở chế độ optimal, khoá mọi param TRỪ horizon (horizon không thuộc
+  // không gian tuning — xem benchmark/tune_params.py)
+  const readOnlyKeys = paramMode === 'optimal' && model
+    ? Object.keys(model.params).filter(k => k !== 'horizon')
+    : []
 
   return (
     <div className="flex flex-1 overflow-hidden">
@@ -163,11 +344,28 @@ export default function ForecastPage() {
             onChange={setTrainEnd}
             dateRange={dateRange}
           />
-          {model && Object.keys(model.params).length > 0 && (
+          {model && (
+            <ParamModeToggle
+              mode={paramMode}
+              onChange={handleParamModeChange}
+              optimalMeta={optimalMeta}
+              optimalLoading={optimalLoading}
+            />
+          )}
+          {/* Model có bucket (LightGBM) + đang ở chế độ optimal → hiển thị
+              tóm tắt tham số RIÊNG theo bucket, KHÔNG dùng ParamPanel (gây
+              hiểu nhầm vì mỗi bucket 1 giá trị khác nhau, không thể gộp
+              thành 1 slider chung) */}
+          {model && paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket' && (
+            <BucketParamsSummary bucketOverrides={optimalMeta.bucket_overrides} />
+          )}
+          {model && Object.keys(model.params).length > 0
+            && !(paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket') && (
             <ParamPanel
               schema={model.params}
               values={params}
               onChange={setParams}
+              readOnlyKeys={readOnlyKeys}
             />
           )}
         </div>

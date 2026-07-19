@@ -33,6 +33,7 @@ scipy>=1.12.0                  # scipy.stats.linregress cho trend_slope
 
 # ── Machine Learning ──────────────────────────────────────────
 lightgbm>=4.3.0                # LGBMForecaster — model mặc định
+optuna>=3.6.0                  # benchmark/tune_params.py — tìm tham số tối ưu (WRMSSE)
 
 
 # ── Testing (test_data.py) ────────────────────────────────────
@@ -45,8 +46,8 @@ matplotlib>=3.8.0
 seaborn>=0.13.0
 
 duckdb>=0.10.0
+pmdarima>=2.0.4               # ArimaForecaster (auto_arima)
 prophet>=1.1.5               # Prophet forecaster
 tensorflow>=2.15.0           # LSTM forecaster
 statsmodels>=0.14.0          # ARIMA forecaster
 scikit-learn>=1.4.0          # utilities cho sampling/metrics
-

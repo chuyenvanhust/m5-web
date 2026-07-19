@@ -2,7 +2,7 @@
 Pydantic schemas cho request/response của API.
 """
 from pydantic import BaseModel, Field
-from typing import Any
+from typing import Any, Literal, Optional
 
 
 # ── Request ───────────────────────────────────────────────────────────────────
@@ -18,7 +18,18 @@ class ForecastRequest(BaseModel):
     )
     params: dict[str, Any] = Field(
         default={},
-        description="Hyperparameters cho model — lấy từ DEFAULT_PARAMS của model"
+        description="Hyperparameters cho model — lấy từ DEFAULT_PARAMS của model. "
+                    "Bị BỎ QUA (trừ 'horizon') khi param_mode='optimal' và model đã "
+                    "được tune — xem trường 'param_mode'."
+    )
+    param_mode: Literal["manual", "optimal"] = Field(
+        default="manual",
+        description="'manual' = dùng đúng params người dùng tự chỉnh trong `params` "
+                    "(hành vi mặc định, như trước giờ). "
+                    "'optimal' = dùng bộ tham số tối ưu do Optuna tìm ra "
+                    "(benchmark/tune_params.py, đọc từ benchmark/results/best_params.json). "
+                    "Nếu model chưa được tune, tự động fallback về 'manual' và trả về "
+                    "ghi chú ở `param_note`.",
     )
 
 
@@ -46,8 +57,25 @@ class ForecastResponse(BaseModel):
     # Actual sau train_end nếu data tồn tại (để so sánh)
     actual: list[dict]
 
-    # Metrics nếu có actual để tính
+    # Metrics nếu có actual để tính (mae, rmse, rmsse, mape, wrmsse, revenue_weight_pct)
     metrics: dict[str, float] = {}
+
+    # Feature importance (chỉ model có hỗ trợ, vd LightGBM) — xem
+    # LgbmForecaster.get_feature_importance(). {} nếu model không hỗ trợ.
+    # Cấu trúc: {"overall": [{feature, importance_pct, description}, ...],
+    #            "by_bucket": {"1-7": [...], ...}}
+    feature_importance: dict[str, Any] = {}
+
+    # Chế độ tham số THỰC SỰ đã dùng — có thể khác param_mode được request nếu
+    # optimal được yêu cầu nhưng model chưa tune (tự fallback về manual).
+    param_mode_used: str = "manual"
+
+    # Ghi chú khi có fallback (vd model chưa tune) — None nếu không có gì bất thường
+    param_note: Optional[str] = None
+
+    # Bộ params thực sự đưa vào model.fit() — để UI hiển thị minh bạch khi
+    # dùng param_mode="optimal" (người dùng thấy được giá trị tối ưu là gì)
+    params_used: dict[str, Any] = {}
 
 
 class SeriesInfo(BaseModel):

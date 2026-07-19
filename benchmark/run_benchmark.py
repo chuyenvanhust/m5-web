@@ -2,13 +2,29 @@
 Automation Test CLI — benchmark ARIMA vs LightGBM vs LSTM trên cùng tập
 folds walk-forward + cùng tập series đã sample.
 
-Đo: accuracy (MAE/RMSE), thời gian train, CPU (user+system), RAM đỉnh
-(tracemalloc) cho mỗi (model, series, fold) — phục vụ yêu cầu so sánh
+Đo: accuracy (MAE/RMSE/RMSSE/WRMSSE), thời gian train, CPU (user+system), RAM
+đỉnh (tracemalloc) cho mỗi (model, series, fold) — phục vụ yêu cầu so sánh
 hiệu năng & độ chính xác theo đặc tả "Hướng 3".
+
+=== Thay đổi so với bản trước ===
+1. Thêm RMSSE (dùng backend/services/metrics_service.py — CÙNG công thức với
+   trang Forecast, tránh lệch kết quả giữa 2 nơi).
+2. Thêm "weight" (tỷ trọng doanh thu, Level-12 — DataService.get_series_weights_batch)
+   cho từng (series, fold), tính 1 LẦN cho mỗi fold (không phụ thuộc model) rồi
+   dùng lại cho cả 3 model — tránh N+1 query.
+   → benchmark_service.get_summary() dùng 2 cột "rmsse" + "weight" này để tính
+     WRMSSE tổng hợp theo model (xem metrics_service.weighted_rmsse).
+3. Thêm biến môi trường BENCHMARK_PARAM_MODE:
+     - "manual"  (mặc định, GIỮ NGUYÊN hành vi cũ): mỗi model train với
+       params={} → dùng DEFAULT_PARAMS như trước giờ.
+     - "optimal": mỗi model train với bộ tham số tối ưu đã tune bằng Optuna
+       (benchmark/tune_params.py). Model chưa tune → tự fallback về DEFAULT_PARAMS.
+   Cột "param_mode" được ghi vào CSV để biết run nào dùng chế độ nào.
 
 Chạy:
     BENCHMARK_MODE=QUICK python -m benchmark.run_benchmark   # 2 series × 1 fold
     BENCHMARK_MODE=FULL  python -m benchmark.run_benchmark   # 100 series × 8 folds
+    BENCHMARK_PARAM_MODE=optimal python -m benchmark.run_benchmark  # dùng tham số đã tune
 
 Output: benchmark/results/benchmark_results.csv
 """
@@ -24,6 +40,8 @@ from datetime import timedelta
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from backend.services.data_service import get_data_service
+from backend.services.metrics_service import compute_point_metrics
+from backend.services.tuning_service import load_best_entry_for_model
 from backend.models.arima_model import ArimaForecaster
 from backend.models.lstm_model  import LstmForecaster
 from backend.models.lgbm_model  import LgbmForecaster
@@ -39,9 +57,48 @@ def _eta(elapsed_sec: float, done: int, total: int) -> str:
     return str(timedelta(seconds=int(remaining)))
 
 
+def _resolve_params(model_cls, param_mode: str) -> dict:
+    """
+    Trả về params dùng để fit(), theo param_mode:
+      - "manual"  → {} (model.fit sẽ tự merge với DEFAULT_PARAMS, y hệt bản cũ)
+      - "optimal" → tham số tối ưu từ best_params.json, nếu có:
+          + Model có bucket (LightGBM, entry["mode"]=="per_bucket"): trả về
+            {"bucket_overrides": {...}} — MỖI bucket (near/mid/far) dùng
+            ĐÚNG bộ tham số riêng đã tune (xem tune_model_bucketed trong
+            tune_params.py và LgbmForecaster.fit()). Trước đây dùng
+            `load_best_params_for_model()` (chỉ đọc field "params" phẳng)
+            nên LUÔN trả None cho entry per_bucket — đã sửa, đọc entry ĐẦY
+            ĐỦ qua `load_best_entry_for_model()`.
+          + Model KHÔNG có bucket (ARIMA/LSTM): trả về entry["params"] như cũ.
+        Nếu chưa tune hoặc không có kết quả hợp lệ → fallback về {} (in cảnh
+        báo 1 lần cho mỗi model qua caller).
+    """
+    if param_mode != "optimal":
+        return {}
+
+    entry = load_best_entry_for_model(model_cls.MODEL_ID)
+    if not entry:
+        return {}
+
+    if entry.get("mode") == "per_bucket":
+        bucket_overrides = {
+            label: info["params"]
+            for label, info in entry.get("bucket_overrides", {}).items()
+            if info.get("params")
+        }
+        return {"bucket_overrides": bucket_overrides} if bucket_overrides else {}
+
+    return dict(entry["params"]) if entry.get("params") else {}
+
+
 def run_pipeline():
     mode = os.getenv("BENCHMARK_MODE", "QUICK")
-    print(f"🏁 Đang khởi chạy quy trình kiểm thử tự động [Chế độ: {mode}]...")
+    param_mode = os.getenv("BENCHMARK_PARAM_MODE", "manual")
+    if param_mode not in ("manual", "optimal"):
+        param_mode = "manual"
+
+    print(f"🏁 Đang khởi chạy quy trình kiểm thử tự động "
+          f"[Chế độ: {mode} | Tham số: {param_mode}]...")
 
     _BASE = Path(__file__).resolve().parent.parent
 
@@ -78,6 +135,16 @@ def run_pipeline():
 
     print(f"📋 Kế hoạch: {n_series} series × {n_folds} folds × {n_models} models "
           f"= {total_jobs} lần train\n")
+
+    # ── Params theo param_mode — resolve 1 lần cho mỗi model (không đổi giữa
+    #    các series/fold) ────────────────────────────────────────────────────
+    params_by_model = {}
+    for model_cls in MODEL_CLASSES:
+        params = _resolve_params(model_cls, param_mode)
+        params_by_model[model_cls] = params
+        if param_mode == "optimal" and not params:
+            print(f"⚠️  {model_cls.MODEL_NAME}: chưa có tham số tối ưu — "
+                  f"dùng DEFAULT_PARAMS (hãy chạy `python -m benchmark.tune_params` trước).")
 
     # ── Vòng lặp chính ───────────────────────────────────────────────────────
     db         = get_data_service()
@@ -117,13 +184,20 @@ def run_pipeline():
             horizon     = len(test_data)
             y_true_vals = test_data["sales"].values
 
+            # Trọng số doanh thu (Level-12) cho (item, store) tại fold này —
+            # tính 1 lần, dùng chung cho cả 3 model bên dưới.
+            weight = db.get_series_weights_batch(
+                [(item_id, store_id)], fold["train_end"]
+            ).get((item_id, store_id), 0.0)
+
             for model_cls in MODEL_CLASSES:
                 forecaster = model_cls()
                 forecaster._full_df = full_df
 
                 t0 = time.perf_counter()
                 try:
-                    profile = forecaster.fit_with_profiling(train_data, params={})
+                    fit_params = params_by_model[model_cls].copy()
+                    profile = forecaster.fit_with_profiling(train_data, params=fit_params)
                     preds, predict_profile = forecaster.predict_with_profiling(horizon)
                     elapsed = time.perf_counter() - t0
 
@@ -135,12 +209,18 @@ def run_pipeline():
                         )
                         pred_vals = np.concatenate([pred_vals, pad])
 
-                    mae  = float(np.mean(np.abs(y_true_vals - pred_vals)))
-                    rmse = float(np.sqrt(np.mean((y_true_vals - pred_vals) ** 2)))
+                    point_metrics = compute_point_metrics(
+                        y_true_vals.tolist(), pred_vals.tolist(),
+                        train_series=train_data["sales"].fillna(0).tolist(),
+                    )
+                    mae   = point_metrics.get("mae")
+                    rmse  = point_metrics.get("rmse")
+                    rmsse = point_metrics.get("rmsse")
 
                     # [LOG 2] Kết quả từng (model, fold)
                     print(f"       fold {fold_id} | {forecaster.MODEL_NAME:<10} "
                           f"MAE={mae:.4f}  RMSE={rmse:.4f}  "
+                          f"RMSSE={rmsse if rmsse is not None else float('nan'):.4f}  "
                           f"train={profile.get('train_time_sec', 0):.2f}s  "
                           f"RAM={profile.get('memory_peak_mb', 0):.1f}MB")
 
@@ -149,8 +229,11 @@ def run_pipeline():
                         "store_id":         store_id,
                         "fold_id":          fold_id,
                         "model_name":       forecaster.MODEL_NAME,
-                        "mae":              round(mae,  4),
-                        "rmse":             round(rmse, 4),
+                        "param_mode":       param_mode,
+                        "mae":              mae,
+                        "rmse":             rmse,
+                        "rmsse":            rmsse,
+                        "weight":           round(float(weight), 8),
                         "train_time_sec":   profile.get("train_time_sec",   0.0),
                         "predict_time_sec": predict_profile.get("predict_time_sec", 0.0),
                         "cpu_user_sec":     profile.get("cpu_user_sec"),
@@ -170,8 +253,11 @@ def run_pipeline():
                         "store_id":         store_id,
                         "fold_id":          fold_id,
                         "model_name":       getattr(model_cls, "MODEL_NAME", model_cls.__name__),
+                        "param_mode":       param_mode,
                         "mae":              None,
                         "rmse":             None,
+                        "rmsse":            None,
+                        "weight":           round(float(weight), 8),
                         "train_time_sec":   None,
                         "predict_time_sec": None,
                         "cpu_user_sec":     None,

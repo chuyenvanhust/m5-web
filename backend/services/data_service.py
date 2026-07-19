@@ -1,11 +1,19 @@
 """
 DataService — Đọc sales_clean.parquet thông qua DuckDB nhúng (In-memory Engine).
 Tận dụng tính năng Filter / Projection Pushdown để tối ưu hóa hiệu năng truy vấn trên 59M dòng.
+
+=== Thay đổi mới: get_series_weights_batch() ===
+Thêm để phục vụ WRMSSE (xem backend/services/metrics_service.py). Tính
+trọng số doanh thu (sales * sell_price) của từng series trong 28 ngày cuối
+trước 1 mốc train_end, SO VỚI TOÀN BỘ doanh thu công ty (toàn dataset)
+cùng kỳ — đúng tinh thần trọng số Level-12 của M5 gốc. Dùng 1 query
+GROUP BY cho tập series + 1 query SUM tổng, tránh N+1 query khi benchmark
+chạy hàng trăm series.
 """
 import pandas as pd
 import numpy as np
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 import logging
 import duckdb
 import threading
@@ -172,6 +180,73 @@ class DataService:
             "start": start_dt.strftime("%Y-%m-%d") if hasattr(start_dt, "strftime") else str(start_dt)[:10],
             "end":   end_dt.strftime("%Y-%m-%d")   if hasattr(end_dt,   "strftime") else str(end_dt)[:10],
         }
+
+    # ── WRMSSE support ────────────────────────────────────────────────────────
+
+    def get_series_weights_batch(
+        self,
+        pairs: List[Tuple[str, str]],
+        train_end: str,
+        window: int = 28,
+    ) -> Dict[Tuple[str, str], float]:
+        """
+        Tính trọng số WRMSSE cho từng cặp (item_id, store_id) trong `pairs`:
+
+            weight_i = revenue_i / total_revenue_toan_dataset
+
+        trong đó revenue = SUM(sales * sell_price) trong `window` ngày cuối
+        cùng TRƯỚC train_end (không bao gồm train_end + 1 trở đi — tránh lộ
+        thông tin tương lai). `total_revenue_toan_dataset` là tổng doanh thu
+        của TẤT CẢ series trong cùng cửa sổ thời gian đó (không chỉ trong
+        `pairs`) — đúng tinh thần trọng số Level-12 gốc của M5, KHÔNG phải
+        tỷ trọng nội bộ trong tập mẫu.
+
+        Trả về {}: nếu `pairs` rỗng.
+        Trả về weight=0.0 cho các cặp không có dữ liệu/doanh thu trong window.
+        """
+        if not pairs:
+            return {}
+
+        start_date = (
+            pd.Timestamp(train_end) - pd.Timedelta(days=window)
+        ).strftime("%Y-%m-%d")
+
+        # ── Doanh thu riêng từng series trong `pairs` ───────────────────────
+        conditions = " OR ".join(["(item_id = ? AND store_id = ?)"] * len(pairs))
+        pair_params: list = []
+        for item_id, store_id in pairs:
+            pair_params.extend([item_id, store_id])
+
+        series_query = f"""
+            SELECT item_id, store_id,
+                   SUM(sales * COALESCE(sell_price, 0)) AS revenue
+            FROM sales
+            WHERE date > ? AND date <= ?
+              AND ({conditions})
+            GROUP BY item_id, store_id
+        """
+        series_params = [start_date, train_end] + pair_params
+        series_df = self._execute(series_query, series_params).df()
+
+        # ── Tổng doanh thu TOÀN BỘ dataset cùng cửa sổ thời gian (mẫu số) ───
+        total_query = """
+            SELECT SUM(sales * COALESCE(sell_price, 0)) AS total_revenue
+            FROM sales WHERE date > ? AND date <= ?
+        """
+        total_row = self._execute(total_query, [start_date, train_end]).fetchone()
+        total_revenue = float(total_row[0]) if total_row and total_row[0] else 0.0
+
+        weights: Dict[Tuple[str, str], float] = {}
+        for _, row in series_df.iterrows():
+            key = (row["item_id"], row["store_id"])
+            revenue = float(row["revenue"]) if row["revenue"] is not None else 0.0
+            weights[key] = (revenue / total_revenue) if total_revenue > 0 else 0.0
+
+        # Đảm bảo mọi pair đều có key (kể cả không tìm thấy doanh thu → 0.0)
+        for pair in pairs:
+            weights.setdefault(pair, 0.0)
+
+        return weights
 
 
 # Singleton instance toàn cục

@@ -1,66 +1,26 @@
 """
 Router: /api/forecast — chạy model và trả kết quả dự báo.
+
+Thay đổi so với bản trước:
+  - Metrics (mae/rmse/rmsse/mape) chuyển sang dùng chung
+    backend/services/metrics_service.py (trước đây có 1 bản `_compute_metrics`
+    riêng ở đây, dễ lệch với benchmark). Thêm WRMSSE + revenue_weight_pct.
+  - Thêm 2 chế độ chọn tham số qua `req.param_mode`:
+      "manual"  : dùng đúng params người dùng tự chỉnh trong UI (như cũ).
+      "optimal" : dùng bộ tham số tối ưu do Optuna tìm ra ở trang Benchmark
+                  (benchmark/tune_params.py → benchmark/results/best_params.json).
+                  Nếu model chưa được tune, tự fallback về manual và trả
+                  `param_note` giải thích cho UI hiển thị.
 """
-import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 from ..schemas import ForecastRequest, ForecastResponse
 from ..models.registry import get_model, list_models
 from ..services.data_service import get_data_service
+from ..services import metrics_service
+from ..services.tuning_service import load_best_entry_for_model
 
 router = APIRouter(prefix="/api/forecast", tags=["forecast"])
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _compute_metrics(
-    actual: list[float],
-    forecast: list[float],
-    train_series: list[float] | None = None,
-) -> dict:
-    """
-    Tính MAE, RMSE, RMSSE và MAPE (chỉ trên actual > 0).
-
-    RMSSE (Root Mean Squared Scaled Error) — thước đo chính thức M5:
-        RMSSE = RMSE / RMSE_naive
-        RMSE_naive = sqrt(mean((y[t] - y[t-1])^2)) trên tập train
-    Giá trị < 1.0 nghĩa là model tốt hơn naive forecast (lấy ngày hôm qua làm dự báo).
-
-    Lý do thêm RMSSE: MAPE bị phá vỡ khi actual=0 (chia cho 0), rất phổ biến
-    trong intermittent demand. MAPE 91% không nói lên điều gì có ý nghĩa.
-    RMSSE không bị ảnh hưởng bởi zeros và chuẩn hóa được theo độ khó của series.
-    """
-    if not actual or not forecast:
-        return {}
-
-    n = min(len(actual), len(forecast))
-    a = np.array(actual[:n],   dtype=float)
-    f = np.array(forecast[:n], dtype=float)
-
-    mae  = float(np.mean(np.abs(a - f)))
-    rmse = float(np.sqrt(np.mean((a - f) ** 2)))
-
-    # MAPE chỉ tính trên actual > 0
-    nonzero = a > 0
-    mape = (
-        float(np.mean(np.abs((a[nonzero] - f[nonzero]) / a[nonzero])) * 100)
-        if nonzero.any() else None
-    )
-
-    # RMSSE — cần train series để tính naive RMSE baseline
-    rmsse = None
-    if train_series is not None and len(train_series) >= 2:
-        t = np.array(train_series, dtype=float)
-        naive_rmse = float(np.sqrt(np.mean((t[1:] - t[:-1]) ** 2)))
-        if naive_rmse > 0:
-            rmsse = round(rmse / naive_rmse, 4)
-
-    metrics = {"mae": round(mae, 4), "rmse": round(rmse, 4)}
-    if rmsse is not None:
-        metrics["rmsse"] = rmsse
-    if mape is not None:
-        metrics["mape"] = round(mape, 2)
-    return metrics
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -82,10 +42,11 @@ def run_forecast(req: ForecastRequest):
     Flow:
     1. Load series từ DataService
     2. Split train / test theo train_end
-    3. fit() model
-    4. predict() horizon ngày
-    5. Nếu có actual sau train_end → tính metrics
-    6. Trả về history (90 ngày), forecast, actual, metrics
+    3. Xác định params thực sự dùng (manual hoặc optimal — xem docstring module)
+    4. fit() model
+    5. predict() horizon ngày
+    6. Nếu có actual sau train_end → tính metrics (mae/rmse/rmsse/mape/wrmsse)
+    7. Trả về history (180 ngày), forecast, actual, metrics, params_used
     """
     svc = get_data_service()
 
@@ -107,15 +68,64 @@ def run_forecast(req: ForecastRequest):
     except ValueError as e:
         raise HTTPException(400, str(e))
 
+    # ── Xác định params thực sự dùng: manual vs optimal ─────────────────────────
+    final_params = req.params.copy()
+    param_mode_used = req.param_mode
+    param_note = None
+
+    if req.param_mode == "optimal":
+        entry = load_best_entry_for_model(req.model_id)
+
+        if entry and entry.get("mode") == "per_bucket":
+            # LightGBM (direct-like) — mỗi bucket horizon (near/mid/far) có
+            # bộ tham số RIÊNG do tune_model_bucketed() tìm ra (xem
+            # benchmark/tune_params.py). Gộp vào params["bucket_overrides"]
+            # để LgbmForecaster.fit() áp dụng đúng cho từng bucket.
+            bucket_overrides = {
+                label: info["params"]
+                for label, info in entry.get("bucket_overrides", {}).items()
+                if info.get("params")
+            }
+            if bucket_overrides:
+                final_params = {"bucket_overrides": bucket_overrides}
+                if "horizon" in req.params:
+                    final_params["horizon"] = req.params["horizon"]
+                # Giữ lại các lựa chọn thủ công khác của user không thuộc
+                # phạm vi tune riêng bucket (vd auto_min_child_samples)
+                for k, v in req.params.items():
+                    final_params.setdefault(k, v)
+            else:
+                param_mode_used = "manual"
+                param_note = (
+                    f"Model '{req.model_id}' đã tune nhưng KHÔNG bucket nào có "
+                    "kết quả hợp lệ. Đang dùng tham số tự chỉnh / mặc định."
+                )
+
+        elif entry and entry.get("params"):
+            # ARIMA/LSTM (không có bucket) — 1 bộ tham số dùng chung, như cũ.
+            # best_params.json KHÔNG chứa 'horizon' (tune_params.py loại trừ
+            # nó khỏi không gian tìm kiếm) — giữ lại horizon user đã chọn.
+            final_params = dict(entry["params"])
+            if "horizon" in req.params:
+                final_params["horizon"] = req.params["horizon"]
+
+        else:
+            param_mode_used = "manual"
+            param_note = (
+                f"Chưa có tham số tối ưu cho model '{req.model_id}'. "
+                "Hãy chạy Optuna tuning ở trang Benchmark (POST /api/benchmark/tune) trước. "
+                "Đang dùng tham số tự chỉnh / mặc định."
+            )
+
     # ── Fit ────────────────────────────────────────────────────────────────────
     try:
         model._full_df = full_df   # inject trước fit để các model lookup calendar
-        model.fit(train_df, req.params.copy())
+        model.fit(train_df, final_params.copy())
     except Exception as e:
         raise HTTPException(500, f"Lỗi khi train model: {e}")
 
     # ── Predict ────────────────────────────────────────────────────────────────
-    horizon = req.params.get("horizon", 14)
+    horizon = final_params.get("horizon", 14)
     try:
         forecast_df = model.predict(horizon)
     except Exception as e:
@@ -134,13 +144,29 @@ def run_forecast(req: ForecastRequest):
             .to_dict("records")
         )
 
-    # ── Metrics ────────────────────────────────────────────────────────────────
+    # ── Metrics (mae/rmse/rmsse/mape + wrmsse) ──────────────────────────────────
     metrics = {}
     if actual_records:
         actual_vals   = [r["actual"]   for r in actual_records]
         forecast_vals = [r["forecast"] for r in forecast_df.to_dict("records")]
         train_sales   = train_df["sales"].fillna(0).tolist()
-        metrics = _compute_metrics(actual_vals, forecast_vals, train_series=train_sales)
+        metrics = metrics_service.compute_point_metrics(
+            actual_vals, forecast_vals, train_series=train_sales
+        )
+
+        # WRMSSE (xấp xỉ Level-12, xem metrics_service.weighted_rmsse) — với
+        # đúng 1 series, giá trị chuẩn hoá sẽ TRÙNG với RMSSE (trọng số chỉ có
+        # ý nghĩa phân biệt khi so sánh NHIỀU series cùng lúc, xem trang
+        # Benchmark). Vẫn hiển thị để người dùng thấy tỷ trọng doanh thu của
+        # series này trong toàn bộ dataset.
+        if metrics.get("rmsse") is not None:
+            key = (req.item_id, req.store_id)
+            weights = svc.get_series_weights_batch([key], req.train_end)
+            weight = weights.get(key, 0.0)
+            wrmsse = metrics_service.weighted_rmsse({key: metrics["rmsse"]}, {key: weight})
+            if wrmsse is not None:
+                metrics["wrmsse"] = wrmsse
+            metrics["revenue_weight_pct"] = round(weight * 100, 4)
 
     # ── History (180 ngày context) ──────────────────────────────────────────────
     history_records = (
@@ -148,6 +174,14 @@ def run_forecast(req: ForecastRequest):
         .assign(date=lambda d: d["date"].dt.strftime("%Y-%m-%d"))
         .to_dict("records")
     )
+
+    # ── Feature importance (chỉ model có hỗ trợ, vd LightGBM) ───────────────────
+    feature_importance = {}
+    if hasattr(model, "get_feature_importance"):
+        try:
+            feature_importance = model.get_feature_importance(top_n=15)
+        except Exception:
+            feature_importance = {}   # không để lỗi phụ này làm hỏng cả response
 
     return ForecastResponse(
         item_id    = req.item_id,
@@ -158,6 +192,10 @@ def run_forecast(req: ForecastRequest):
         forecast   = forecast_df.to_dict("records"),
         actual     = actual_records,
         metrics    = metrics,
+        feature_importance = feature_importance,
+        param_mode_used = param_mode_used,
+        param_note      = param_note,
+        params_used     = final_params,
     )
 
 
