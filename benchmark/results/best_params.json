@@ -18,54 +18,54 @@
     "bucket_overrides": {
       "near": {
         "params": {
-          "n_estimators": 243,
+          "n_estimators": 393,
           "learning_rate": 0.01,
-          "num_leaves": 55,
-          "max_depth": 7,
-          "min_child_samples": 45,
-          "tweedie_variance_power": 1.0,
-          "subsample": 0.8,
-          "colsample_bytree": 0.65
+          "num_leaves": 45,
+          "max_depth": 4,
+          "min_child_samples": 27,
+          "tweedie_variance_power": 1.3,
+          "subsample": 1.0,
+          "colsample_bytree": 0.9
         },
-        "wrmsse": 1.2918,
-        "n_trials": 20,
+        "wrmsse": 0.8899,
+        "n_trials": 30,
         "range": "1-7"
       },
       "mid": {
         "params": {
-          "n_estimators": 246,
-          "learning_rate": 0.11,
-          "num_leaves": 80,
-          "max_depth": 9,
-          "min_child_samples": 14,
-          "tweedie_variance_power": 1.0,
-          "subsample": 0.7,
-          "colsample_bytree": 1.0
+          "n_estimators": 398,
+          "learning_rate": 0.014,
+          "num_leaves": 48,
+          "max_depth": 4,
+          "min_child_samples": 28,
+          "tweedie_variance_power": 1.3,
+          "subsample": 1.0,
+          "colsample_bytree": 0.85
         },
-        "wrmsse": 1.0723,
-        "n_trials": 20,
+        "wrmsse": 0.8766,
+        "n_trials": 30,
         "range": "8-14"
       },
       "far": {
         "params": {
-          "n_estimators": 329,
-          "learning_rate": 0.14800000000000002,
-          "num_leaves": 62,
-          "max_depth": 6,
-          "min_child_samples": 32,
-          "tweedie_variance_power": 1.3,
-          "subsample": 1.0,
-          "colsample_bytree": 0.7
+          "n_estimators": 272,
+          "learning_rate": 0.109,
+          "num_leaves": 16,
+          "max_depth": 10,
+          "min_child_samples": 43,
+          "tweedie_variance_power": 1.1,
+          "subsample": 0.65,
+          "colsample_bytree": 0.65
         },
-        "wrmsse": 0.7217,
-        "n_trials": 20,
+        "wrmsse": 0.9456,
+        "n_trials": 30,
         "range": "15-28"
       }
     },
-    "n_series": 10,
-    "n_folds": 2,
+    "n_series": 100,
+    "n_folds": 8,
     "seed": 42,
-    "tuned_at": "2026-07-19T15:44:40"
+    "tuned_at": "2026-07-20T00:21:22"
   },
   "lstm": {
     "params": {
