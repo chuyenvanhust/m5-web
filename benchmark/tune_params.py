@@ -379,15 +379,51 @@ def tune_model(
           f"{n_series} series (random, seed={seed}) × {n_folds} folds (rải đều)")
 
     if not tunable:
+        # FIX: trước đây trả về wrmsse=None ngay lập tức — khiến model này
+        # (vd ARIMA) KHÔNG THỂ so sánh được với LightGBM/LSTM trong
+        # best_params.json (không biết ARIMA "đạt chuẩn" hay chưa). Không có
+        # tham số để Optuna tune KHÔNG có nghĩa là không đo được WRMSSE —
+        # vẫn chạy 1 lượt _evaluate_params() với DEFAULT_PARAMS (params={})
+        # trên đúng series/fold pool để có 1 con số WRMSSE baseline, dùng
+        # _evaluate_params() (đường dẫn CHUNG với các model khác) để đảm
+        # bảo công thức tính giống hệt nhau.
+        db = get_data_service()
+        series_pool = _load_series_pool(n_series, seed=seed)
+        folds = _load_folds(n_folds)
+        picked_fold_ids = [f.get("fold", f.get("fold_id")) for f in folds]
+
+        full_dfs = {}
+        for _, row in series_pool.iterrows():
+            df = db.get_series(row["item_id"], row["store_id"])
+            if not df.empty:
+                df["date_str"] = df["date"].dt.strftime("%Y-%m-%d")
+                full_dfs[(row["item_id"], row["store_id"])] = df
+
+        baseline_wrmsse = None
+        if full_dfs:
+            pairs = list(full_dfs.keys())
+            weight_by_fold = {}
+            for fold in folds:
+                fold_id = fold.get("fold", fold.get("fold_id"))
+                weight_by_fold[fold_id] = db.get_series_weights_batch(pairs, fold["train_end"])
+            baseline_wrmsse = _evaluate_params(model_cls, {}, full_dfs, folds, weight_by_fold)
+
         entry = {
             "params":   {},
-            "wrmsse":   None,
+            "wrmsse":   baseline_wrmsse,
             "n_trials": 0,
-            "note":     "Không có tham số tunable ngoài 'horizon' — dùng mặc định.",
+            "n_series": len(full_dfs),
+            "n_folds":  len(folds),
+            "seed":     seed,
+            "fold_ids": picked_fold_ids,
+            "note":     "Không có tham số tunable ngoài 'horizon' — WRMSSE đo bằng "
+                        "DEFAULT_PARAMS (không qua Optuna) để vẫn so sánh được với "
+                        "các model khác.",
             "tuned_at": datetime.datetime.now().isoformat(timespec="seconds"),
         }
         save_best_params(model_id, entry)
-        print(f"   ⚠️  {model_id}: không có tham số để tune, bỏ qua Optuna.")
+        status = f"WRMSSE (mặc định) = {baseline_wrmsse}" if baseline_wrmsse is not None else "không đo được"
+        print(f"   ⚠️  {model_id}: không có tham số để tune Optuna — {status}.")
         return entry
 
     db = get_data_service()
@@ -428,7 +464,10 @@ def tune_model(
             raise optuna.TrialPruned()
         return score
 
-    study = optuna.create_study(direction="minimize")
+    study = optuna.create_study(
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=seed),
+    )
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
 
     if not study.best_trials:
@@ -531,7 +570,10 @@ def tune_model_bucketed(
                 raise optuna.TrialPruned()
             return score
 
-        study = optuna.create_study(direction="minimize")
+        study = optuna.create_study(
+            direction="minimize",
+            sampler=optuna.samplers.TPESampler(seed=seed),
+        )
         study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
 
         if not study.best_trials:
@@ -572,9 +614,10 @@ def run_tuning():
         or list(MODEL_REGISTRY.keys())
     )
 
-    n_trials = int(os.getenv("TUNE_N_TRIALS", "20"))
-    n_series = int(os.getenv("TUNE_N_SERIES", "10"))
-    n_folds  = int(os.getenv("TUNE_N_FOLDS", "2"))
+   
+    n_trials = 30
+    n_series = 100
+    n_folds  = 8
     seed     = int(os.getenv("TUNE_SEED", str(DEFAULT_SEED)))
 
     print(f"🏁 Bắt đầu Optuna tuning cho models: {model_ids} "

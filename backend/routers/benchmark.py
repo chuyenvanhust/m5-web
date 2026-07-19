@@ -92,11 +92,24 @@ def get_best_params_for_model(model_id: str):
     return entry
 
 
+@router.get("/tune/status")
+def get_tuning_status():
+    """Trạng thái tiến trình Optuna tuning hiện tại — frontend poll endpoint
+    này để biết có tiến trình nào đang chạy hay không (và model/tham số nào),
+    dùng để khoá các nút "chạy tuning" tránh bấm chạy chồng lên nhau."""
+    return service.get_tuning_status()
+
+
 @router.post("/tune")
 def trigger_tuning(payload: TuningRequest):
-    return service.trigger_tuning(
-        models=payload.models,
-        n_trials=payload.n_trials,
-        n_series=payload.n_series,
-        n_folds=payload.n_folds,
-    )
+    try:
+        return service.trigger_tuning(
+            models=payload.models,
+            n_trials=payload.n_trials,
+            n_series=payload.n_series,
+            n_folds=payload.n_folds,
+        )
+    except RuntimeError as e:
+        # Đã có tiến trình tuning khác đang chạy — xem
+        # BenchmarkService.trigger_tuning() / is_tuning_running().
+        raise HTTPException(status_code=409, detail=str(e))

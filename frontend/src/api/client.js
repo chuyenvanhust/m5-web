@@ -69,3 +69,7 @@ export const getAllBestParams = () =>
 // options: { models?: string[], n_trials?: number, n_series?: number, n_folds?: number }
 export const runTuning = (options = {}) =>
   api.post('/benchmark/tune', options).then(r => r.data)
+
+// { running: bool, models?, n_trials?, n_series?, n_folds?, pid?, started_at?, last_run? }
+export const getTuningStatus = () =>
+  api.get('/benchmark/tune/status').then(r => r.data)

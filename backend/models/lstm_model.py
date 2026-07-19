@@ -22,6 +22,23 @@ class LstmForecaster(BaseForecaster):
     DEFAULT_PARAMS = {
         "horizon":  {"type": "int", "default": 14, "min": 1, "max": 28, "label": "Horizon (ngày)"},
         "lookback": {"type": "int", "default": 7,  "min": 3, "max": 14, "label": "Lookback (ngày trước)"},
+        # FIX: trước đây epochs bị HARDCODE=3 trong fit() — quá ít để LSTM
+        # hội tụ (mạng gần như chưa học được gì), khiến WRMSSE ~1.0 (chỉ
+        # ngang/thua naive) bất kể lookback được Optuna tune thế nào. Nay
+        # đưa epochs thành tham số tunable, default nâng 3 → 40, kèm
+        # early stopping (xem fit()) để tránh overfit khi epochs cao mà
+        # chuỗi ngắn.
+        "epochs": {
+            "type": "int", "default": 40, "min": 10, "max": 150,
+            "tuning_range": {"min": 20, "max": 100},
+            "label": "Epochs", "help": "Số vòng huấn luyện. Trước đây cố định=3 (thiếu, gây underfit)",
+        },
+        # Số unit của tầng LSTM — trước đây hardcode=32, không tunable.
+        "units": {
+            "type": "int", "default": 32, "min": 8, "max": 128,
+            "tuning_range": {"min": 16, "max": 64},
+            "label": "LSTM units",
+        },
     }
 
     def __init__(self):
@@ -37,9 +54,13 @@ class LstmForecaster(BaseForecaster):
         from keras import Input
         from tensorflow.keras.models import Sequential
         from tensorflow.keras.layers import LSTM, Dense
+        from tensorflow.keras.callbacks import EarlyStopping
 
-        if params and "lookback" in params:
+        params = params or {}
+        if "lookback" in params:
             self.lookback = int(params["lookback"])
+        epochs = int(params.get("epochs", self.DEFAULT_PARAMS["epochs"]["default"]))
+        units  = int(params.get("units",  self.DEFAULT_PARAMS["units"]["default"]))
 
         train_df = train_df.sort_values("date")
         self._last_date = train_df["date"].max()
@@ -65,11 +86,23 @@ class LstmForecaster(BaseForecaster):
         n_feat = X.shape[2]
         self.model = Sequential([
             Input(shape=(self.lookback, n_feat)),
-            LSTM(32, activation="relu"),
+            LSTM(units, activation="relu"),
             Dense(1),
         ])
         self.model.compile(optimizer="adam", loss="mse")
-        self.model.fit(X, y, epochs=3, batch_size=32, verbose=0)
+
+        # FIX: epochs tunable (không còn hardcode=3) + EarlyStopping trên
+        # validation_split để tận dụng epochs cao (đủ hội tụ) mà không
+        # overfit chuỗi ngắn — dừng sớm nếu val_loss không cải thiện.
+        use_validation = len(X) >= 20  # chuỗi quá ngắn thì bỏ validation split
+        fit_kwargs = dict(epochs=epochs, batch_size=32, verbose=0)
+        if use_validation:
+            fit_kwargs["validation_split"] = 0.15
+            fit_kwargs["callbacks"] = [EarlyStopping(
+                monitor="val_loss", patience=5, restore_best_weights=True,
+            )]
+
+        self.model.fit(X, y, **fit_kwargs)
 
         self._last_window = data_scaled[-self.lookback:].copy()   # (lookback, n_features)
 

@@ -1,56 +1,63 @@
 {
   "arima": {
     "params": {},
-    "wrmsse": null,
+    "wrmsse": 1.0425,
     "n_trials": 0,
-    "note": "Không có tham số tunable ngoài 'horizon' — dùng mặc định.",
-    "tuned_at": "2026-07-19T14:56:26"
+    "n_series": 10,
+    "n_folds": 2,
+    "seed": 42,
+    "fold_ids": [
+      1,
+      8
+    ],
+    "note": "Không có tham số tunable ngoài 'horizon' — WRMSSE đo bằng DEFAULT_PARAMS (không qua Optuna) để vẫn so sánh được với các model khác.",
+    "tuned_at": "2026-07-19T15:52:17"
   },
   "lgbm": {
     "mode": "per_bucket",
     "bucket_overrides": {
       "near": {
         "params": {
-          "n_estimators": 83,
-          "learning_rate": 0.128,
-          "num_leaves": 26,
-          "max_depth": 4,
-          "min_child_samples": 9,
-          "tweedie_variance_power": 1.1,
-          "subsample": 0.95,
-          "colsample_bytree": 0.95
+          "n_estimators": 243,
+          "learning_rate": 0.01,
+          "num_leaves": 55,
+          "max_depth": 7,
+          "min_child_samples": 45,
+          "tweedie_variance_power": 1.0,
+          "subsample": 0.8,
+          "colsample_bytree": 0.65
         },
-        "wrmsse": 1.1531,
+        "wrmsse": 1.2918,
         "n_trials": 20,
         "range": "1-7"
       },
       "mid": {
         "params": {
-          "n_estimators": 260,
-          "learning_rate": 0.15,
-          "num_leaves": 31,
-          "max_depth": 5,
-          "min_child_samples": 33,
-          "tweedie_variance_power": 1.1,
-          "subsample": 0.9,
-          "colsample_bytree": 0.75
+          "n_estimators": 246,
+          "learning_rate": 0.11,
+          "num_leaves": 80,
+          "max_depth": 9,
+          "min_child_samples": 14,
+          "tweedie_variance_power": 1.0,
+          "subsample": 0.7,
+          "colsample_bytree": 1.0
         },
-        "wrmsse": 1.0517,
+        "wrmsse": 1.0723,
         "n_trials": 20,
         "range": "8-14"
       },
       "far": {
         "params": {
-          "n_estimators": 151,
-          "learning_rate": 0.14900000000000002,
-          "num_leaves": 50,
-          "max_depth": 10,
-          "min_child_samples": 44,
+          "n_estimators": 329,
+          "learning_rate": 0.14800000000000002,
+          "num_leaves": 62,
+          "max_depth": 6,
+          "min_child_samples": 32,
           "tweedie_variance_power": 1.3,
-          "subsample": 0.75,
-          "colsample_bytree": 0.95
+          "subsample": 1.0,
+          "colsample_bytree": 0.7
         },
-        "wrmsse": 0.6886,
+        "wrmsse": 0.7217,
         "n_trials": 20,
         "range": "15-28"
       }
@@ -58,7 +65,7 @@
     "n_series": 10,
     "n_folds": 2,
     "seed": 42,
-    "tuned_at": "2026-07-19T14:58:21"
+    "tuned_at": "2026-07-19T15:44:40"
   },
   "lstm": {
     "params": {

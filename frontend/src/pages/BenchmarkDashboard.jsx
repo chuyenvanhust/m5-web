@@ -1,10 +1,18 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { BarChart3, Play, RefreshCw, AlertTriangle, Database, Sparkles } from 'lucide-react'
 import {
   getBenchmarkSummary, runBenchmark,
   getStorageBenchmark, runStorageBenchmark,
-  getAllBestParams, runTuning,
+  getAllBestParams, runTuning, getTuningStatus,
 } from '../api/client'
+
+// 3 model riêng biệt — mỗi model 1 nút, chạy độc lập (KHÔNG đồng thời, xem
+// khoá ở backend/services/benchmark_service.py::is_tuning_running()).
+const TUNABLE_MODELS = [
+  { id: 'arima', label: 'ARIMA' },
+  { id: 'lgbm',  label: 'LightGBM' },
+  { id: 'lstm',  label: 'LSTM' },
+]
 
 // ── Bảng so sánh model (accuracy + CPU/RAM/thời gian) ──────────────────────────
 function ModelSummaryTable({ rows }) {
@@ -198,9 +206,14 @@ export default function BenchmarkDashboard() {
   const [bestParams,  setBestParams]  = useState({})
   const [loading,     setLoading]     = useState(true)
   const [running,     setRunning]     = useState(false)
-  const [tuning,      setTuning]      = useState(false)
   const [paramMode,   setParamMode]   = useState('manual')
   const [error,       setError]       = useState(null)
+
+  // ── Optuna tuning: trạng thái khoá (từ backend) + form nhập tay ─────────
+  const [tuningStatus, setTuningStatus] = useState({ running: false })
+  const [triggering,   setTriggering]   = useState(null)  // model_id vừa bấm, chờ backend xác nhận
+  const [tuneParams,   setTuneParams]   = useState({ n_trials: 20, n_series: 30, n_folds: 4 })
+  const wasTuningRef = useRef(false)
 
   const loadAll = useCallback(() => {
     setLoading(true)
@@ -218,6 +231,30 @@ export default function BenchmarkDashboard() {
   }, [])
 
   useEffect(() => { loadAll() }, [loadAll])
+
+  // Poll trạng thái tuning liên tục (không phụ thuộc việc CHÍNH tab này có
+  // bấm nút hay không) — để nếu người dùng reload trang giữa lúc tuning
+  // đang chạy (vd do 1 tab khác/1 lần gọi API trước đó), UI vẫn khoá đúng
+  // nút và hiển thị đúng model đang chạy, thay vì tưởng nhầm là rảnh.
+  const pollTuningStatus = useCallback(() => {
+    getTuningStatus().then(setTuningStatus).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    pollTuningStatus()
+    const id = setInterval(pollTuningStatus, 5000)
+    return () => clearInterval(id)
+  }, [pollTuningStatus])
+
+  useEffect(() => {
+    // Vừa chuyển từ "đang chạy" → "đã xong" (poll thấy running=false lần
+    // đầu sau khi trước đó true) — tải lại bảng best-params để thấy kết
+    // quả mới ngay, không cần người dùng tự bấm "Tải lại".
+    if (wasTuningRef.current && !tuningStatus.running) {
+      loadAll()
+    }
+    wasTuningRef.current = tuningStatus.running
+  }, [tuningStatus.running, loadAll])
 
   async function handleRunModelBenchmark() {
     setRunning(true)
@@ -248,20 +285,26 @@ export default function BenchmarkDashboard() {
     }
   }
 
-  async function handleRunTuning() {
-    setTuning(true)
+  async function handleRunTuning(modelId) {
+    // Chặn thêm 1 lớp ở client (ngoài khoá thật sự ở backend) — tránh gọi
+    // API thừa khi rõ ràng đang bận.
+    if (tuningStatus.running || triggering) return
+
+    setTriggering(modelId)
+    setError(null)
     try {
-      await runTuning({ n_trials: 20, n_series: 10, n_folds: 2 })
-      // Optuna tuning chạy nền — thường lâu hơn benchmark thường, poll lâu hơn
-      let attempts = 0
-      const poll = setInterval(() => {
-        loadAll()
-        if (++attempts >= 20) clearInterval(poll)
-      }, 30000)
+      await runTuning({
+        models:   [modelId],
+        n_trials: tuneParams.n_trials,
+        n_series: tuneParams.n_series,
+        n_folds:  tuneParams.n_folds,
+      })
+      await pollTuningStatus()
     } catch (e) {
+      // 409 = đã có tiến trình khác đang chạy (xem backend/routers/benchmark.py)
       setError(e.response?.data?.detail ?? e.message)
     } finally {
-      setTimeout(() => setTuning(false), 10000)
+      setTriggering(null)
     }
   }
 
@@ -333,28 +376,90 @@ export default function BenchmarkDashboard() {
 
       {/* Optuna hyperparameter tuning — tìm tham số tối ưu cho mỗi model */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-        <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-white font-bold text-lg">
-              Optuna Tuning — Tìm tham số tối ưu (theo WRMSSE)
-            </h2>
-          </div>
-          <button
-            onClick={handleRunTuning}
-            disabled={tuning}
-            className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
-                       bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-800
-                       disabled:text-gray-500 text-white font-medium"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {tuning ? 'Đang tune...' : 'Chạy Optuna Tuning'}
-          </button>
+        <div className="flex items-center gap-2 mb-4">
+          <Sparkles className="w-5 h-5 text-emerald-400" />
+          <h2 className="text-white font-bold text-lg">
+            Optuna Tuning — Tìm tham số tối ưu (theo WRMSSE)
+          </h2>
         </div>
+
+        {/* Nhập số trials/series/folds — áp dụng cho lần bấm nút tiếp theo */}
+        <div className="flex flex-wrap items-end gap-3 mb-4">
+          <label className="flex flex-col text-xs text-gray-400 gap-1">
+            Số trials
+            <input
+              type="number" min={1}
+              value={tuneParams.n_trials}
+              disabled={tuningStatus.running}
+              onChange={e => setTuneParams(p => ({ ...p, n_trials: Math.max(1, Number(e.target.value) || 1) }))}
+              className="w-24 bg-gray-800 border border-gray-700 rounded px-2 py-1.5
+                         text-gray-100 disabled:opacity-50"
+            />
+          </label>
+          <label className="flex flex-col text-xs text-gray-400 gap-1">
+            Số series
+            <input
+              type="number" min={1} max={100}
+              value={tuneParams.n_series}
+              disabled={tuningStatus.running}
+              onChange={e => setTuneParams(p => ({ ...p, n_series: Math.max(1, Number(e.target.value) || 1) }))}
+              className="w-24 bg-gray-800 border border-gray-700 rounded px-2 py-1.5
+                         text-gray-100 disabled:opacity-50"
+            />
+          </label>
+          <label className="flex flex-col text-xs text-gray-400 gap-1">
+            Số folds
+            <input
+              type="number" min={1} max={8}
+              value={tuneParams.n_folds}
+              disabled={tuningStatus.running}
+              onChange={e => setTuneParams(p => ({ ...p, n_folds: Math.max(1, Number(e.target.value) || 1) }))}
+              className="w-24 bg-gray-800 border border-gray-700 rounded px-2 py-1.5
+                         text-gray-100 disabled:opacity-50"
+            />
+          </label>
+        </div>
+
+        {/* 3 nút riêng — mỗi nút chỉ tune ĐÚNG 1 model. Khoá TẤT CẢ khi có
+            bất kỳ tiến trình nào đang chạy (kể cả từ tab khác — phản ánh
+            đúng tuningStatus.running lấy từ backend), tránh 2 tiến trình
+            Optuna chạy song song tranh CPU / ghi đè best_params.json. */}
+        <div className="flex flex-wrap gap-2 mb-3">
+          {TUNABLE_MODELS.map(({ id, label }) => {
+            const isThisRunning = tuningStatus.running && (tuningStatus.models ?? []).includes(id)
+            const disabled = tuningStatus.running || triggering !== null
+            return (
+              <button
+                key={id}
+                onClick={() => handleRunTuning(id)}
+                disabled={disabled}
+                className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
+                           bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-800
+                           disabled:text-gray-500 text-white font-medium"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {isThisRunning
+                  ? `Đang tune ${label}...`
+                  : triggering === id
+                    ? 'Đang gửi...'
+                    : `Tune ${label}`}
+              </button>
+            )
+          })}
+        </div>
+
+        {tuningStatus.running && (
+          <p className="text-amber-400 text-xs mb-3">
+            ⏳ Đang chạy tuning cho <b>{(tuningStatus.models ?? []).join(', ')}</b>{' '}
+            ({tuningStatus.n_trials} trials × {tuningStatus.n_series} series × {tuningStatus.n_folds} folds,
+            bắt đầu lúc {tuningStatus.started_at}) — các nút bị khoá cho tới khi xong,
+            tránh chạy chồng lên nhau.
+          </p>
+        )}
+
         <p className="text-gray-500 text-xs mb-3">
-          Chạy nền, tìm bộ tham số tốt nhất cho từng model (20 trials × 10 series × 2 folds
-          mặc định). Sau khi xong, có thể dùng ở trang Forecast bằng cách chọn
-          "Tham số tối ưu".
+          Mỗi lần chỉ chạy được 1 model (chạy nền, có thể mất vài phút tới vài giờ tuỳ
+          số trials/series/folds). Bấm nút khác trong lúc đang chạy sẽ bị từ chối.
         </p>
         {!loading && <BestParamsTable bestParams={bestParams} />}
       </div>
