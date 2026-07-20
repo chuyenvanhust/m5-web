@@ -1,18 +1,11 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
-import { BarChart3, Play, RefreshCw, AlertTriangle, Database, Sparkles } from 'lucide-react'
+import { BarChart3, Play, RefreshCw, AlertTriangle, Database, Sparkles, Server } from 'lucide-react'
 import {
-  getBenchmarkSummary, runBenchmark,
+  getBenchmarkSummary,
   getStorageBenchmark, runStorageBenchmark,
   getAllBestParams, runTuning, getTuningStatus,
+  runOfflineTrainLgbm, runArimaBenchmark
 } from '../api/client'
-
-// 3 model riêng biệt — mỗi model 1 nút, chạy độc lập (KHÔNG đồng thời, xem
-// khoá ở backend/services/benchmark_service.py::is_tuning_running()).
-const TUNABLE_MODELS = [
-  { id: 'arima', label: 'ARIMA' },
-  { id: 'lgbm',  label: 'LightGBM' },
-  { id: 'lstm',  label: 'LSTM' },
-]
 
 // ── Bảng so sánh model (accuracy + CPU/RAM/thời gian) ──────────────────────────
 function ModelSummaryTable({ rows }) {
@@ -66,7 +59,7 @@ function ModelSummaryTable({ rows }) {
   )
 }
 
-// ── Bảng so sánh storage engine (DuckDB vs SQLite) ─────────────────────────────
+// ── Bảng so sánh storage engine ─────────────────────────────────────────────
 function StorageTable({ rows }) {
   if (!rows?.length) return null
   return (
@@ -94,7 +87,6 @@ function StorageTable({ rows }) {
 }
 
 // ── Bảng tham số tối ưu (Optuna) theo model ─────────────────────────────────────
-// Card cho model KHÔNG có bucket (ARIMA/LSTM) — 1 bộ tham số dùng chung
 function FlatParamsCard({ modelId, entry }) {
   return (
     <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-3">
@@ -124,7 +116,6 @@ function FlatParamsCard({ modelId, entry }) {
   )
 }
 
-// Card cho model CÓ bucket (LightGBM: near/mid/far) — mỗi bucket 1 bộ tham số riêng
 function BucketParamsCard({ modelId, entry }) {
   const bucketOverrides = entry.bucket_overrides ?? {}
   const labels = Object.keys(bucketOverrides)
@@ -191,11 +182,13 @@ function BestParamsTable({ bestParams }) {
   }
   return (
     <div className="flex flex-col gap-3">
-      {entries.map(([modelId, entry]) => (
-        entry.mode === "per_bucket"
+      {entries.map(([modelId, entry]) => {
+        // Hide LSTM if it exists in historical data
+        if (modelId === 'lstm') return null;
+        return entry.mode === "per_bucket"
           ? <BucketParamsCard key={modelId} modelId={modelId} entry={entry} />
           : <FlatParamsCard   key={modelId} modelId={modelId} entry={entry} />
-      ))}
+      })}
     </div>
   )
 }
@@ -206,12 +199,12 @@ export default function BenchmarkDashboard() {
   const [bestParams,  setBestParams]  = useState({})
   const [loading,     setLoading]     = useState(true)
   const [running,     setRunning]     = useState(false)
-  const [paramMode,   setParamMode]   = useState('manual')
+  const [runningModel, setRunningModel] = useState(null)
   const [error,       setError]       = useState(null)
 
-  // ── Optuna tuning: trạng thái khoá (từ backend) + form nhập tay ─────────
+  // ── Optuna tuning ─────────
   const [tuningStatus, setTuningStatus] = useState({ running: false })
-  const [triggering,   setTriggering]   = useState(null)  // model_id vừa bấm, chờ backend xác nhận
+  const [triggering,   setTriggering]   = useState(null)
   const [tuneParams,   setTuneParams]   = useState({ n_trials: 20, n_series: 30, n_folds: 4 })
   const wasTuningRef = useRef(false)
 
@@ -223,19 +216,12 @@ export default function BenchmarkDashboard() {
         setSummary(sumRes.status === 'fulfilled' ? sumRes.value : [])
         setStorage(stoRes.status === 'fulfilled' ? stoRes.value : [])
         setBestParams(bestRes.status === 'fulfilled' ? bestRes.value : {})
-        if (sumRes.status === 'rejected' && stoRes.status === 'rejected') {
-          setError('Chưa có dữ liệu benchmark. Nhấn "Chạy Automation Test" để bắt đầu.')
-        }
       })
       .finally(() => setLoading(false))
   }, [])
 
   useEffect(() => { loadAll() }, [loadAll])
 
-  // Poll trạng thái tuning liên tục (không phụ thuộc việc CHÍNH tab này có
-  // bấm nút hay không) — để nếu người dùng reload trang giữa lúc tuning
-  // đang chạy (vd do 1 tab khác/1 lần gọi API trước đó), UI vẫn khoá đúng
-  // nút và hiển thị đúng model đang chạy, thay vì tưởng nhầm là rảnh.
   const pollTuningStatus = useCallback(() => {
     getTuningStatus().then(setTuningStatus).catch(() => {})
   }, [])
@@ -247,29 +233,52 @@ export default function BenchmarkDashboard() {
   }, [pollTuningStatus])
 
   useEffect(() => {
-    // Vừa chuyển từ "đang chạy" → "đã xong" (poll thấy running=false lần
-    // đầu sau khi trước đó true) — tải lại bảng best-params để thấy kết
-    // quả mới ngay, không cần người dùng tự bấm "Tải lại".
     if (wasTuningRef.current && !tuningStatus.running) {
       loadAll()
     }
     wasTuningRef.current = tuningStatus.running
   }, [tuningStatus.running, loadAll])
 
-  async function handleRunModelBenchmark() {
+  async function handleTrainLgbm() {
     setRunning(true)
+    setRunningModel('lgbm')
+    setError(null)
     try {
-      await runBenchmark(false, paramMode)
-      // Script chạy bất đồng bộ (Popen) — chờ rồi reload kết quả
+      await runOfflineTrainLgbm()
+      // Chờ script nền hoàn tất rồi reload bảng benchmark
       let attempts = 0
       const poll = setInterval(() => {
         loadAll()
-        if (++attempts >= 10) clearInterval(poll)
+        if (++attempts >= 15) clearInterval(poll)
       }, 30000)
     } catch (e) {
       setError(e.response?.data?.detail ?? e.message)
     } finally {
-      setTimeout(() => setRunning(false), 8000)
+      setTimeout(() => {
+        setRunning(false)
+        setRunningModel(null)
+      }, 10000) // Đợi 10s cho chắc chắn background task start
+    }
+  }
+
+  async function handleBenchmarkArima() {
+    setRunning(true)
+    setRunningModel('arima')
+    setError(null)
+    try {
+      await runArimaBenchmark()
+      let attempts = 0
+      const poll = setInterval(() => {
+        loadAll()
+        if (++attempts >= 15) clearInterval(poll)
+      }, 20000)
+    } catch (e) {
+      setError(e.response?.data?.detail ?? e.message)
+    } finally {
+      setTimeout(() => {
+        setRunning(false)
+        setRunningModel(null)
+      }, 10000)
     }
   }
 
@@ -286,10 +295,7 @@ export default function BenchmarkDashboard() {
   }
 
   async function handleRunTuning(modelId) {
-    // Chặn thêm 1 lớp ở client (ngoài khoá thật sự ở backend) — tránh gọi
-    // API thừa khi rõ ràng đang bận.
     if (tuningStatus.running || triggering) return
-
     setTriggering(modelId)
     setError(null)
     try {
@@ -301,63 +307,34 @@ export default function BenchmarkDashboard() {
       })
       await pollTuningStatus()
     } catch (e) {
-      // 409 = đã có tiến trình khác đang chạy (xem backend/routers/benchmark.py)
       setError(e.response?.data?.detail ?? e.message)
     } finally {
       setTriggering(null)
     }
   }
+  
+  const isAnyRunning = running || tuningStatus.running || triggering !== null;
 
   return (
     <div className="mt-6 flex flex-col gap-4">
+      {/* ── Model Training & Benchmark ──────────────────────────────────────── */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-        <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+        <div className="flex items-center justify-between flex-wrap gap-3 mb-6">
           <div className="flex items-center gap-2">
-            <BarChart3 className="w-5 h-5 text-blue-400" />
+            <Server className="w-5 h-5 text-blue-400" />
             <h2 className="text-white font-bold text-lg">
-              Benchmark — ARIMA vs LightGBM vs LSTM
+              Model Training & Benchmark Center
             </h2>
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Chọn param_mode cho lần benchmark tiếp theo */}
-            <div className="flex bg-gray-800 border border-gray-700 rounded-lg p-0.5 text-xs">
-              <button
-                onClick={() => setParamMode('manual')}
-                className={`px-2.5 py-1.5 rounded-md transition-colors ${
-                  paramMode === 'manual' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                Mặc định
-              </button>
-              <button
-                onClick={() => setParamMode('optimal')}
-                className={`px-2.5 py-1.5 rounded-md transition-colors ${
-                  paramMode === 'optimal' ? 'bg-emerald-600 text-white' : 'text-gray-400 hover:text-gray-200'
-                }`}
-              >
-                Tối ưu
-              </button>
-            </div>
-            <button
-              onClick={loadAll}
-              disabled={loading}
-              className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
-                         bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Tải lại
-            </button>
-            <button
-              onClick={handleRunModelBenchmark}
-              disabled={running}
-              className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
-                         bg-blue-600 hover:bg-blue-500 disabled:bg-gray-800
-                         disabled:text-gray-500 text-white font-medium"
-            >
-              <Play className="w-3.5 h-3.5" />
-              {running ? 'Đang chạy...' : 'Chạy Automation Test'}
-            </button>
-          </div>
+          <button
+            onClick={loadAll}
+            disabled={loading}
+            className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
+                       bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Tải lại
+          </button>
         </div>
 
         {error && (
@@ -368,13 +345,92 @@ export default function BenchmarkDashboard() {
           </div>
         )}
 
+        {/* ── Nút điều khiển các mô hình (chỉ 1 nút chạy được lúc đó) ── */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+          
+          {/* LightGBM */}
+          <div className="bg-gray-800/60 border border-gray-700 p-4 rounded-xl flex flex-col gap-3">
+            <div className="flex justify-between items-start">
+              <div>
+                <h3 className="text-white font-bold uppercase mb-1">LightGBM (Global Model)</h3>
+                <p className="text-gray-400 text-xs leading-relaxed">
+                  Huấn luyện offline trên toàn bộ dữ liệu cửa hàng và lưu weights (booster). 
+                  Sử dụng weights này ở phần Dự Báo.
+                </p>
+              </div>
+              <span className="bg-blue-900/40 text-blue-400 text-[10px] px-2 py-1 rounded border border-blue-800">
+                Lưu Weights Offline
+              </span>
+            </div>
+            
+            <button
+              onClick={handleTrainLgbm}
+              disabled={isAnyRunning}
+              className={`flex items-center justify-center gap-2 text-sm px-4 py-2.5 rounded-lg font-medium transition-all ${
+                isAnyRunning && runningModel !== 'lgbm' ? 'bg-gray-800 text-gray-500 border border-gray-700 opacity-50 cursor-not-allowed' :
+                runningModel === 'lgbm' ? 'bg-blue-600 text-white cursor-wait' :
+                'bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-900/20'
+              }`}
+            >
+              {runningModel === 'lgbm' ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" /> Đang Train & Benchmark...
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" /> Train Offline & Benchmark
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* ARIMA */}
+          <div className="bg-gray-800/60 border border-gray-700 p-4 rounded-xl flex flex-col gap-3">
+            <div className="flex justify-between items-start">
+              <div>
+                <h3 className="text-white font-bold uppercase mb-1">ARIMA (Local Model)</h3>
+                <p className="text-gray-400 text-xs leading-relaxed">
+                  Mô hình đơn biến (chạy nhanh). Luôn tự train ngay lúc dự báo, không lưu weights. 
+                  Nhấn nút này để đánh giá độ chính xác (Benchmark).
+                </p>
+              </div>
+              <span className="bg-gray-700 text-gray-300 text-[10px] px-2 py-1 rounded border border-gray-600">
+                Train Trực Tiếp
+              </span>
+            </div>
+            
+            <button
+              onClick={handleBenchmarkArima}
+              disabled={isAnyRunning}
+              className={`flex items-center justify-center gap-2 text-sm px-4 py-2.5 rounded-lg font-medium transition-all ${
+                isAnyRunning && runningModel !== 'arima' ? 'bg-gray-800 text-gray-500 border border-gray-700 opacity-50 cursor-not-allowed' :
+                runningModel === 'arima' ? 'bg-gray-700 text-white cursor-wait' :
+                'bg-gray-700 hover:bg-gray-600 text-white'
+              }`}
+            >
+              {runningModel === 'arima' ? (
+                <>
+                  <RefreshCw className="w-4 h-4 animate-spin" /> Đang Benchmark...
+                </>
+              ) : (
+                <>
+                  <BarChart3 className="w-4 h-4" /> Run Benchmark ARIMA
+                </>
+              )}
+            </button>
+          </div>
+
+        </div>
+
+        {/* ── Bảng kết quả Benchmark ── */}
+        <h3 className="text-gray-300 font-semibold mb-3">Kết quả Benchmark gần nhất</h3>
         {loading
-          ? <p className="text-gray-500 text-sm">⏳ Đang tải kết quả benchmark...</p>
-          : <ModelSummaryTable rows={summary} />
+          ? <p className="text-gray-500 text-sm">⏳ Đang tải kết quả...</p>
+          : <ModelSummaryTable rows={summary.filter(r => r.model !== 'LSTM')} />
         }
       </div>
 
-      {/* Optuna hyperparameter tuning — tìm tham số tối ưu cho mỗi model */}
+      {/* ── Optuna hyperparameter tuning ─────────────────────────────────────── */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
         <div className="flex items-center gap-2 mb-4">
           <Sparkles className="w-5 h-5 text-emerald-400" />
@@ -383,7 +439,6 @@ export default function BenchmarkDashboard() {
           </h2>
         </div>
 
-        {/* Nhập số trials/series/folds — áp dụng cho lần bấm nút tiếp theo */}
         <div className="flex flex-wrap items-end gap-3 mb-4">
           <label className="flex flex-col text-xs text-gray-400 gap-1">
             Số trials
@@ -420,29 +475,23 @@ export default function BenchmarkDashboard() {
           </label>
         </div>
 
-        {/* 3 nút riêng — mỗi nút chỉ tune ĐÚNG 1 model. Khoá TẤT CẢ khi có
-            bất kỳ tiến trình nào đang chạy (kể cả từ tab khác — phản ánh
-            đúng tuningStatus.running lấy từ backend), tránh 2 tiến trình
-            Optuna chạy song song tranh CPU / ghi đè best_params.json. */}
         <div className="flex flex-wrap gap-2 mb-3">
-          {TUNABLE_MODELS.map(({ id, label }) => {
+          {[{ id: 'lgbm', label: 'LightGBM' }, { id: 'arima', label: 'ARIMA' }].map(({ id, label }) => {
             const isThisRunning = tuningStatus.running && (tuningStatus.models ?? []).includes(id)
-            const disabled = tuningStatus.running || triggering !== null
+            const disabled = isAnyRunning
             return (
               <button
                 key={id}
                 onClick={() => handleRunTuning(id)}
                 disabled={disabled}
-                className="flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg
-                           bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-800
-                           disabled:text-gray-500 text-white font-medium"
+                className={`flex items-center gap-1.5 text-xs px-3 py-2 rounded-lg font-medium transition-colors ${
+                  isThisRunning ? 'bg-emerald-600 text-white cursor-wait' :
+                  disabled ? 'bg-gray-800 text-gray-500 opacity-50 cursor-not-allowed' :
+                  'bg-emerald-600 hover:bg-emerald-500 text-white'
+                }`}
               >
-                <Play className="w-3.5 h-3.5" />
-                {isThisRunning
-                  ? `Đang tune ${label}...`
-                  : triggering === id
-                    ? 'Đang gửi...'
-                    : `Tune ${label}`}
+                <Sparkles className="w-3.5 h-3.5" />
+                {isThisRunning ? `Đang tune ${label}...` : triggering === id ? 'Đang gửi...' : `Tune ${label}`}
               </button>
             )
           })}
@@ -452,19 +501,17 @@ export default function BenchmarkDashboard() {
           <p className="text-amber-400 text-xs mb-3">
             ⏳ Đang chạy tuning cho <b>{(tuningStatus.models ?? []).join(', ')}</b>{' '}
             ({tuningStatus.n_trials} trials × {tuningStatus.n_series} series × {tuningStatus.n_folds} folds,
-            bắt đầu lúc {tuningStatus.started_at}) — các nút bị khoá cho tới khi xong,
-            tránh chạy chồng lên nhau.
+            bắt đầu lúc {tuningStatus.started_at}) — các nút bị khoá cho tới khi xong.
           </p>
         )}
 
         <p className="text-gray-500 text-xs mb-3">
-          Mỗi lần chỉ chạy được 1 model (chạy nền, có thể mất vài phút tới vài giờ tuỳ
-          số trials/series/folds). Bấm nút khác trong lúc đang chạy sẽ bị từ chối.
+          Mỗi lần chỉ chạy được 1 model. Các tham số tìm được sẽ làm input cho quá trình Training Offline.
         </p>
         {!loading && <BestParamsTable bestParams={bestParams} />}
       </div>
 
-      {/* Storage engine comparison — NoSQL/SQL optimization */}
+      {/* Storage engine comparison */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
         <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
           <div className="flex items-center gap-2">

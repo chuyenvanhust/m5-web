@@ -48,6 +48,12 @@ export const getBenchmarkResults = () =>
 export const runBenchmark = (quick = true, paramMode = 'manual') =>
   api.post('/benchmark/run', { quick, param_mode: paramMode }).then(r => r.data)
 
+export const runOfflineTrainLgbm = () =>
+  api.post('/benchmark/train-offline/lgbm').then(r => r.data)
+
+export const runArimaBenchmark = () =>
+  api.post('/benchmark/run-arima').then(r => r.data)
+
 export const getStorageBenchmark = () =>
   api.get('/benchmark/storage').then(r => r.data)
 

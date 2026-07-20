@@ -94,9 +94,9 @@ function LoadingState({ modelName }) {
 function TrainEndSelector({ value, onChange, dateRange }) {
   const presets = [
     { label: 'Fold 1',  date: '2016-03-01' },
-    { label: 'Fold 3',  date: '2016-03-29' },
-    { label: 'Fold 5',  date: '2016-04-26' },
-    { label: 'Fold 8',  date: '2016-06-07' },
+    { label: 'Fold 2',  date: '2016-03-29' },
+    { label: 'Fold 3',  date: '2016-04-26' },
+    { label: 'Fold 4 (Private)',  date: '2016-05-24' },
   ]
   return (
     <div className="flex flex-col gap-2">
@@ -133,7 +133,26 @@ function TrainEndSelector({ value, onChange, dateRange }) {
 }
 
 // ── Param mode toggle (manual vs optimal) ───────────────────────────────────────
-function ParamModeToggle({ mode, onChange, optimalMeta, optimalLoading }) {
+function ParamModeToggle({ mode, onChange, optimalMeta, optimalLoading, isPretrained }) {
+  if (isPretrained) {
+    return (
+      <div className="flex flex-col gap-2">
+        <h3 className="text-white font-semibold text-sm uppercase tracking-wider">
+          Chế độ tham số
+        </h3>
+        <div className="bg-blue-900/30 border border-blue-800 rounded-lg p-3 text-xs">
+          <p className="text-blue-400 font-medium mb-1 flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5" />
+            Store-Level Global Model
+          </p>
+          <p className="text-gray-400">
+            Model đã được pre-train offline trên toàn bộ dữ liệu của Store. Dự báo tức thì, không cần tự điều chỉnh tham số.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
   const isBucketed  = optimalMeta?.mode === 'per_bucket'
   const bucketList  = isBucketed ? Object.entries(optimalMeta.bucket_overrides ?? {}) : []
   const bucketValid = bucketList.filter(([, b]) => b.wrmsse != null)
@@ -298,6 +317,8 @@ export default function ForecastPage() {
     }
   }
 
+  const isPretrainedModel = model?.id === 'lgbm'
+
   async function handleRun() {
     if (!series || !model) return
     setLoading(true)
@@ -326,7 +347,8 @@ export default function ForecastPage() {
 
   // Khi ở chế độ optimal, khoá mọi param TRỪ horizon (horizon không thuộc
   // không gian tuning — xem benchmark/tune_params.py)
-  const readOnlyKeys = paramMode === 'optimal' && model
+  // Nếu là model pre-train, cũng khoá mọi param TRỪ horizon.
+  const readOnlyKeys = (paramMode === 'optimal' || isPretrainedModel) && model
     ? Object.keys(model.params).filter(k => k !== 'horizon')
     : []
 
@@ -346,21 +368,22 @@ export default function ForecastPage() {
           />
           {model && (
             <ParamModeToggle
-              mode={paramMode}
+              mode={isPretrainedModel ? 'pretrained' : paramMode}
               onChange={handleParamModeChange}
               optimalMeta={optimalMeta}
               optimalLoading={optimalLoading}
+              isPretrained={isPretrainedModel}
             />
           )}
           {/* Model có bucket (LightGBM) + đang ở chế độ optimal → hiển thị
               tóm tắt tham số RIÊNG theo bucket, KHÔNG dùng ParamPanel (gây
               hiểu nhầm vì mỗi bucket 1 giá trị khác nhau, không thể gộp
               thành 1 slider chung) */}
-          {model && paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket' && (
+          {model && paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket' && !isPretrainedModel && (
             <BucketParamsSummary bucketOverrides={optimalMeta.bucket_overrides} />
           )}
           {model && Object.keys(model.params).length > 0
-            && !(paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket') && (
+            && !(paramMode === 'optimal' && optimalMeta?.mode === 'per_bucket' && !isPretrainedModel) && (
             <ParamPanel
               schema={model.params}
               values={params}
@@ -389,7 +412,7 @@ export default function ForecastPage() {
                 </>
               : <>
                   <Play className="w-4 h-4" />
-                  Run Forecast
+                  {isPretrainedModel ? 'Instant Predict' : 'Run Forecast'}
                 </>
             }
           </button>

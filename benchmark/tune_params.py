@@ -66,12 +66,10 @@ from backend.services.metrics_service import compute_point_metrics, weighted_rms
 from backend.services.tuning_service import save_best_params
 from backend.models.arima_model import ArimaForecaster
 from backend.models.lgbm_model import LgbmForecaster
-from backend.models.lstm_model import LstmForecaster
 
 MODEL_REGISTRY = {
     "arima": ArimaForecaster,
     "lgbm":  LgbmForecaster,
-    "lstm":  LstmForecaster,
 }
 
 _BASE = Path(__file__).resolve().parent.parent
@@ -243,6 +241,19 @@ def _suggest_params(trial: optuna.Trial, schema: dict) -> dict:
         elif ptype == "bool":
             params[key] = trial.suggest_categorical(key, [True, False])
         # type khác (nếu có trong tương lai) — bỏ qua, dùng default của model
+        
+    # v6: Tweedie/Poisson auto-select cho LightGBM
+    if "tweedie_variance_power" in schema:
+        obj_type = trial.suggest_categorical("objective", ["poisson", "tweedie"])
+        if obj_type == "tweedie":
+            meta = schema["tweedie_variance_power"]
+            bounds = meta.get("tuning_range", meta)
+            params["tweedie_variance_power"] = trial.suggest_float(
+                "tweedie_variance_power", bounds.get("min"), bounds.get("max"), step=meta.get("step")
+            )
+        else:
+            params["tweedie_variance_power"] = 1.0  # Poisson
+            
     return params
 
 
@@ -356,6 +367,89 @@ def _evaluate_bucket_params(
                 metrics = compute_point_metrics(y_true, y_pred, train_series=train_sales)
                 rmsse_by_key[key] = metrics.get("rmsse")
             except Exception:
+                rmsse_by_key[key] = None
+
+    return weighted_rmsse(rmsse_by_key, weight_by_key)
+
+
+def _evaluate_global_params(
+    model_cls,
+    params: dict,
+    lo: int,
+    hi: int,
+    full_dfs: dict,
+    folds: list[dict],
+    weight_by_fold: dict,
+) -> Optional[float]:
+    """
+    v6 Global Mini: Đánh giá params trên dữ liệu GỘP của tất cả series trong `full_dfs`.
+    Chỉ gọi `model.fit()` ĐÚNG 1 LẦN cho mỗi fold trên Dataframe gộp.
+    Sau đó dự báo và tính WRMSSE cho TỪNG series.
+    """
+    rmsse_by_key: dict = {}
+    weight_by_key: dict = {}
+
+    for fold in folds:
+        fold_id = fold.get("fold", fold.get("fold_id"))
+        fold_weights = weight_by_fold.get(fold_id, {})
+
+        # Gộp toàn bộ train_data của tất cả series
+        train_parts = []
+        test_dfs = {}
+        for (item_id, store_id), full_df in full_dfs.items():
+            train_data = full_df[
+                (full_df["date_str"] >= fold["train_start"]) &
+                (full_df["date_str"] <= fold["train_end"])
+            ].copy()
+            test_data = full_df[
+                (full_df["date_str"] >= fold["test_start"]) &
+                (full_df["date_str"] <= fold["test_end"])
+            ].copy()
+
+            if train_data.empty or len(test_data) < hi:
+                continue
+
+            train_parts.append(train_data)
+            test_dfs[(item_id, store_id)] = (train_data, test_data)
+
+        if not train_parts:
+            continue
+
+        global_train_df = pd.concat(train_parts, ignore_index=True)
+
+        try:
+            forecaster = model_cls()
+            # Full df gộp không cần thiết vì _global_mode tự lo hierarchy, nhưng có thể truyền rỗng
+            forecaster._full_df = pd.DataFrame() 
+            
+            run_params = {
+                **params, 
+                "horizon": hi, 
+                "_tune_bucket_only": (lo, hi),
+                "_global_mode": True  # Kích hoạt Global mode trong fit()
+            }
+            
+            # Fit 1 LẦN DUY NHẤT trên dữ liệu gộp
+            forecaster.fit(global_train_df, run_params)
+
+            # Dự báo và tính điểm cho từng series
+            for (item_id, store_id), (train_data, test_data) in test_dfs.items():
+                key = (item_id, store_id, fold_id)
+                weight_by_key[key] = fold_weights.get((item_id, store_id), 0.0)
+                
+                preds = forecaster.predict_series(item_id, train_data, hi, day_range=(lo, hi))
+
+                y_true = test_data["sales"].iloc[lo - 1: hi].tolist()
+                y_pred = preds["forecast"].tolist()
+                train_sales = train_data["sales"].fillna(0).tolist()
+                metrics = compute_point_metrics(y_true, y_pred, train_series=train_sales)
+                rmsse_by_key[key] = metrics.get("rmsse")
+                
+        except Exception as e:
+            # Lỗi train model → đánh dấu fail cho tất cả series trong fold này
+            print(f"Lỗi fold {fold_id}: {e}")
+            for (item_id, store_id) in test_dfs.keys():
+                key = (item_id, store_id, fold_id)
                 rmsse_by_key[key] = None
 
     return weighted_rmsse(rmsse_by_key, weight_by_key)
@@ -565,7 +659,7 @@ def tune_model_bucketed(
 
         def objective(trial: optuna.Trial, _lo=lo, _hi=hi, _folds=use_folds) -> float:
             params = _suggest_params(trial, tunable)
-            score = _evaluate_bucket_params(model_cls, params, _lo, _hi, full_dfs, _folds, weight_by_fold)
+            score = _evaluate_global_params(model_cls, params, _lo, _hi, full_dfs, _folds, weight_by_fold)
             if score is None:
                 raise optuna.TrialPruned()
             return score
@@ -617,7 +711,7 @@ def run_tuning():
    
     n_trials = 30
     n_series = 100
-    n_folds  = 8
+    n_folds  = 4
     seed     = int(os.getenv("TUNE_SEED", str(DEFAULT_SEED)))
 
     print(f"🏁 Bắt đầu Optuna tuning cho models: {model_ids} "

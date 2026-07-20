@@ -10,7 +10,7 @@
       1,
       8
     ],
-    "note": "Không có tham số tunable ngoài 'horizon' — WRMSSE đo bằng DEFAULT_PARAMS (không qua Optuna) để vẫn so sánh được với các model khác.",
+    "note": "Kh\u0102\u00b4ng c\u0102\u00b3 tham s\u00e1\u00bb\u2018 tunable ngo\u0102\u00a0i 'horizon' \u00e2\u20ac\u201d WRMSSE \u00c4\u2018o b\u00e1\u00ba\u00b1ng DEFAULT_PARAMS (kh\u0102\u00b4ng qua Optuna) \u00c4\u2018\u00e1\u00bb\u0192 v\u00e1\u00ba\u00abn so s\u0102\u00a1nh \u00c4\u2018\u00c6\u00b0\u00e1\u00bb\u00a3c v\u00e1\u00bb\u203ai c\u0102\u00a1c model kh\u0102\u00a1c.",
     "tuned_at": "2026-07-19T15:52:17"
   },
   "lgbm": {
@@ -63,7 +63,7 @@
       }
     },
     "n_series": 100,
-    "n_folds": 8,
+    "n_folds": 4,
     "seed": 42,
     "tuned_at": "2026-07-20T00:21:22"
   },

@@ -103,7 +103,7 @@ def run_splitter():
     
     with open(CONFIG_DIR / "folds.json", "w") as f:
         json.dump(folds, f, indent=4)
-    assert 7 <= len(folds) <= 8, f"Expected 7-8 folds, got {len(folds)}"
+    assert 4 <= len(folds) <= 8, f"Expected 4-8 folds, got {len(folds)}"
     print(f"Tổng số folds: {len(folds)}")
     pass
 

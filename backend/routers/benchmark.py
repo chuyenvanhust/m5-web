@@ -54,6 +54,16 @@ def trigger_benchmark(payload: QuickBenchmarkRequest):
     return service.trigger_quick_benchmark(quick=payload.quick, param_mode=payload.param_mode)
 
 
+@router.post("/train-offline/lgbm")
+def trigger_train_lgbm():
+    return service.trigger_train_offline_lgbm()
+
+
+@router.post("/run-arima")
+def trigger_run_arima():
+    return service.trigger_arima_benchmark()
+
+
 @router.get("/storage")
 def get_storage_results():
     data = service.get_storage_results()

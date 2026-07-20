@@ -19,6 +19,7 @@ from ..models.registry import get_model, list_models
 from ..services.data_service import get_data_service
 from ..services import metrics_service
 from ..services.tuning_service import load_best_entry_for_model
+from ..models.lgbm_model import LgbmForecaster
 
 router = APIRouter(prefix="/api/forecast", tags=["forecast"])
 
@@ -117,19 +118,37 @@ def run_forecast(req: ForecastRequest):
                 "Đang dùng tham số tự chỉnh / mặc định."
             )
 
-    # ── Fit ────────────────────────────────────────────────────────────────────
-    try:
-        model._full_df = full_df   # inject trước fit để các model lookup calendar
-        model.fit(train_df, final_params.copy())
-    except Exception as e:
-        raise HTTPException(500, f"Lỗi khi train model: {e}")
-
-    # ── Predict ────────────────────────────────────────────────────────────────
+    # ── Fit & Predict ──────────────────────────────────────────────────────────
     horizon = final_params.get("horizon", 14)
+    
     try:
-        forecast_df = model.predict(horizon)
+        if req.model_id == "lgbm":
+            # v6: Load-and-Predict cho LightGBM (dự báo tức thì)
+            if not LgbmForecaster.has_pretrained(req.store_id):
+                raise ValueError(
+                    f"Chưa có Store-Level pretrained model cho store '{req.store_id}'. "
+                    f"Vui lòng chạy offline training trước."
+                )
+            
+            model = LgbmForecaster.load_pretrained(req.store_id)
+            model._full_df = full_df # vẫn cần calendar/price lookup
+            forecast_df = model.predict_series(req.item_id, train_df, horizon)
+            
+            param_mode_used = "pretrained"
+            param_note = (
+                f"Sử dụng Store-Level Global model (pretrained offline). "
+                f"Dự báo tức thì bằng {model.MODEL_NAME}."
+            )
+        else:
+            # Các model khác (ARIMA, LSTM): Fit mới mỗi request (Local mode)
+            model._full_df = full_df
+            model.fit(train_df, final_params.copy())
+            forecast_df = model.predict(horizon)
+            
     except Exception as e:
-        raise HTTPException(500, f"Lỗi khi predict: {e}")
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(500, f"Lỗi khi train/predict: {e}")
 
     # ── Actual (nếu có) ────────────────────────────────────────────────────────
     actual_df = svc.get_series(

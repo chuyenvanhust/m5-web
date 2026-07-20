@@ -181,6 +181,42 @@ class DataService:
             "end":   end_dt.strftime("%Y-%m-%d")   if hasattr(end_dt,   "strftime") else str(end_dt)[:10],
         }
 
+    # ── v6: Store-Level data loading ──────────────────────────────────────────
+
+    def get_store_data(
+        self,
+        store_id: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> pd.DataFrame:
+        """
+        Load TOÀN BỘ dữ liệu của 1 store (~3,000 items × ~1,900 ngày = ~6M dòng).
+        Dùng bởi benchmark/train_store_models.py để train Store-Level Global model.
+
+        Trả về DataFrame đầy đủ (tất cả items trong store), đã sort theo
+        item_id + date — sẵn sàng cho LgbmForecaster.fit() với _global_mode=True.
+        """
+        query = "SELECT * FROM sales WHERE store_id = ?"
+        params: list = [store_id]
+
+        if start_date:
+            query += " AND date >= ?"
+            params.append(start_date)
+        if end_date:
+            query += " AND date <= ?"
+            params.append(end_date)
+
+        query += " ORDER BY item_id ASC, date ASC"
+
+        df = self._execute(query, params).df()
+        if not df.empty:
+            df["date"] = pd.to_datetime(df["date"])
+        return df.reset_index(drop=True)
+
+    def get_all_store_ids(self) -> List[str]:
+        """Trả về danh sách tất cả store_id — dùng bởi train_store_models.py."""
+        return self.get_stores()
+
     # ── WRMSSE support ────────────────────────────────────────────────────────
 
     def get_series_weights_batch(

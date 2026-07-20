@@ -17,7 +17,7 @@ v4: bỏ `min(min_child_samples, 3)` (UI bypass), thêm tweedie_variance_power
 tunable, lưu raw float (không round) vào history đệ quy để lag/rolling bước
 sau không bị nhiễu 0/1, num_leaves 31→63 / min_child_samples 20→5.
 
-v5 (hiện tại) — chuyển từ RECURSIVE sang DIRECT-LIKE (bucket theo horizon):
+v5 — chuyển từ RECURSIVE sang DIRECT-LIKE (bucket theo horizon):
   - VẤN ĐỀ của v4: recursive forecast (dự báo t+1 dùng làm input cho t+2)
     khiến sai số cộng dồn qua từng bước — dù đã lưu raw float (không
     round) để giảm nhiễu, sai số của model vẫn lan truyền vào lag/rolling
@@ -64,14 +64,38 @@ v5 (hiện tại) — chuyển từ RECURSIVE sang DIRECT-LIKE (bucket theo hori
     nguyên giá trị người dùng/Optuna chọn. Tắt toggle để luôn dùng đúng
     giá trị slider.
 
+v6 (hiện tại) — GLOBAL ARCHITECTURE:
+  - VẤN ĐỀ của v5: mỗi request train riêng 1 series (~1,900 dòng) →
+    chậm (30-45s) VÀ model quá yếu vì dữ liệu ít. Tuning cũng sai
+    lệch vì tìm hyperparameter trên dữ liệu nhỏ.
+  - GIẢI PHÁP: chuyển sang kiến trúc Store-Level Global:
+      + TRAINING OFFLINE: train 10 model riêng (1/store), mỗi model học
+        từ TOÀN BỘ ~3,000 items trong store (~6 triệu dòng) → model cực
+        mạnh vì học được cross-series correlation.
+      + CATEGORICAL FEATURES: thêm item_id, dept_id, cat_id làm
+        categorical features → model phân biệt được hành vi từng
+        item/category TRONG cùng 1 model.
+      + SERVING: API chỉ load model pretrained (vài MB) → predict
+        tức thì (< 1 giây thay vì 30 giây).
+      + BỎ round(): trả về raw float để giảm sai số RMSSE.
+  - TUNING: Optuna "Global Mini" — gộp 100 series thành 1 DataFrame
+    duy nhất (~190K dòng), fit 1 lần → tìm hyperparameter phù hợp cho
+    dữ liệu gộp, không bị sai lệch như tune trên 1 series riêng lẻ.
+  - TWEEDIE/POISSON: Optuna tự chọn objective (poisson hoặc tweedie
+    với variance_power tối ưu) thay vì cố định.
+  - BACKWARD COMPAT: chế độ Local (train từng series khi request) vẫn
+    hoạt động cho ARIMA/LSTM và khi chưa có pretrained model.
+
 QUAN TRỌNG: nếu m5-pipeline đổi feature (thêm/bớt/đổi tên) trong
 FEATURE_COLS, phải cập nhật đồng bộ ở đây. Riêng 2 feature engineered
 (`lag1_max7_ratio`, `is_day_before_snap`) và `horizon_step` được tính
 TRỰC TIẾP trong file này (không phụ thuộc pipeline) để tránh rủi ro lệch
 schema giữa train/serving.
 """
+import json
 import pandas as pd
 import numpy as np
+from pathlib import Path
 from typing import Any
 from .base import BaseForecaster
 
@@ -93,7 +117,7 @@ FEATURE_COLS = [
     "rolling_mean_3", "rolling_mean_7", "rolling_mean_14", "rolling_mean_28", "rolling_mean_56",
     "rolling_std_7", "rolling_std_28",
     "rolling_max_7", "rolling_min_7",
-    "days_since_last_sale", "consecutive_zero",
+    "days_since_last_sale", "consecutive_zero", "ratio_mean_56",
 ]
 
 # Feature engineered THÊM trong model này (KHÔNG cần pipeline sinh ra) —
@@ -105,7 +129,21 @@ ENGINEERED_FEATURE_COLS = ["lag1_max7_ratio", "is_day_before_snap"]
 # model/bucket học quan hệ theo khoảng cách dự báo (direct-like, xem v5).
 HORIZON_STEP_COL = "horizon_step"
 
+# ── v6 Global: categorical features cho Store-Level model ──────────────
+# Khi train Global (1 model cho cả store ~3,000 items), model cần phân biệt
+# item nào đang dự báo → thêm item_id/dept_id/cat_id làm categorical feature.
+# dept_id và cat_id được EXTRACT từ item_id (vd FOODS_3_246 → cat=FOODS,
+# dept=FOODS_3) — không cần cột riêng trong parquet.
+GLOBAL_CATEGORICAL_COLS = ["item_id", "dept_id", "cat_id"]
+
 MODEL_FEATURE_COLS = FEATURE_COLS + ENGINEERED_FEATURE_COLS + [HORIZON_STEP_COL]
+
+# Feature cols khi train Global — thêm categorical identifiers
+GLOBAL_MODEL_FEATURE_COLS = GLOBAL_CATEGORICAL_COLS + MODEL_FEATURE_COLS
+
+# Thư mục lưu model pretrained (tạo bởi benchmark/train_store_models.py)
+_BASE = Path(__file__).resolve().parent.parent.parent
+PRETRAINED_DIR = _BASE / "models" / "pretrained"
 
 LAG_WINDOWS          = [1, 2, 3, 5, 7, 14, 28]
 ROLLING_MEAN_WINDOWS = [3, 7, 14, 28, 56]
@@ -165,6 +203,7 @@ FEATURE_DESCRIPTIONS: dict[str, str] = {
     "rolling_min_7":   "Giá trị nhỏ nhất 7 ngày gần nhất — mốc 'đáy' gần đây",
     "days_since_last_sale": "Số ngày kể từ lần bán gần nhất — đặc trưng riêng cho intermittent demand",
     "consecutive_zero":     "Số ngày liên tiếp = 0 tính đến hiện tại — độ 'nguội' của series",
+    "ratio_mean_56":        "Tỷ lệ giữa trung bình và trung vị 56 ngày — đặc trưng cho độ lệch của phân phối dự báo",
     # Engineered v5
     "lag1_max7_ratio":    "[Mới v5] lag_1 / rolling_max_7 — đang ở gần đỉnh hay đã hạ nhiệt so với tuần trước",
     "horizon_step":       "[Mới v5] Khoảng cách (ngày) so với gốc dự báo — giúp model học decay theo horizon",
@@ -190,10 +229,10 @@ class LgbmForecaster(BaseForecaster):
     MODEL_ID    = "lgbm"
     MODEL_NAME  = "LightGBM"
     DESCRIPTION = (
-        "Gradient Boosting Tree — direct-like (2-3 model theo horizon bucket, "
-        "không đệ quy). 36+2 feature (lag/rolling/price/calendar/SNAP + "
-        "lag1_max7_ratio/is_day_before_snap), Tweedie loss, "
-        "auto min_child_samples theo đặc tính series."
+        "Gradient Boosting Tree — Global Store-Level (v6). "
+        "Train offline 1 model/store (~3,000 items, ~6M dòng), dự báo tức thì < 1s. "
+        "Direct-like (2-3 bucket theo horizon), 36+2 feature + item_id/dept_id/cat_id "
+        "categorical, Tweedie/Poisson auto-select."
     )
 
     # True: model hỗ trợ tuning riêng theo từng bucket horizon (xem
@@ -210,18 +249,12 @@ class LgbmForecaster(BaseForecaster):
 
     DEFAULT_PARAMS = {
         "horizon": {
-            "type": "int", "default": 14, "min": 1, "max": 56,
+            "type": "int", "default": 28, "min": 1, "max": 56,
             "label": "Horizon (ngày)", "help": "Số ngày cần dự báo",
         },
         "n_estimators": {
-            "type": "int", "default": 200, "min": 50, "max": 2000,
-            # tuning_range: phạm vi Optuna THỰC SỰ search — hẹp hơn range UI
-            # (min/max ở trên) vì range UI để user thoải mái thử nghiệm thủ
-            # công, còn Optuna cần phạm vi hẹp, thực tế để tránh lãng phí
-            # trial vào vùng giá trị hiếm khi tối ưu cho 1 series đơn lẻ
-            # (~1900 rows) — n_estimators quá lớn (vd >500) hầu như chỉ tốn
-            # thời gian train mà không cải thiện WRMSSE đáng kể.
-            "tuning_range": {"min": 80, "max": 400},
+            "type": "int", "default": 800, "min": 50, "max": 2000,
+            "tuning_range": {"min": 400, "max": 1500},
             "label": "Số cây (n_estimators)",
             "help": "Số lượng cây boosting. Nhiều hơn = chính xác hơn nhưng chậm hơn",
         },
@@ -233,61 +266,40 @@ class LgbmForecaster(BaseForecaster):
             "help": "Tốc độ học. Nhỏ hơn = cần nhiều cây hơn nhưng thường tổng quát hóa tốt hơn",
         },
         "num_leaves": {
-            "type": "int", "default": 63, "min": 4, "max": 256,
-            "tuning_range": {"min": 15, "max": 90},
+            "type": "int", "default": 511, "min": 4, "max": 4095,
+            "tuning_range": {"min": 127, "max": 2047},
             "label": "Số lá (num_leaves)",
-            "help": "Độ phức tạp mỗi cây. 63 là điểm khởi đầu tốt cho retail data",
+            "help": "Độ phức tạp mỗi cây. M5 top solution dùng 2047",
         },
         "max_depth": {
-            # ĐÃ BỎ sentinel -1 (không giới hạn) trộn lẫn trong range liên
-            # tục — trước đây range [-1, 20] khiến Optuna coi -1 như 1 giá
-            # trị "nhỏ hơn 0" trên cùng thang đo liên tục với các depth
-            # thực (4, 8, 15...), làm méo surrogate model (TPE) vì -1 về
-            # bản chất là 1 lựa chọn RỜI RẠC khác loại ("không giới hạn"),
-            # không phải điểm cực trị của cùng 1 trục liên tục. Đổi thành
-            # range bounded thuần túy — num_leaves đã đủ kiểm soát độ phức
-            # tạp, ít khi cần max_depth=-1 cho 1 series đơn lẻ dữ liệu nhỏ.
             "type": "int", "default": 8, "min": 3, "max": 15,
-            "tuning_range": {"min": 4, "max": 10},
+            "tuning_range": {"min": 4, "max": 12},
             "label": "Max depth",
             "help": "Độ sâu tối đa mỗi cây (đã bỏ tùy chọn '-1 = không giới hạn' "
                     "để tránh làm méo không gian tìm kiếm của Optuna)",
         },
         "min_child_samples": {
-            "type": "int", "default": 5, "min": 1, "max": 200,
-            "tuning_range": {"min": 5, "max": 50},
+            "type": "int", "default": 1000, "min": 1, "max": 5000,
+            "tuning_range": {"min": 100, "max": 4095},
             "label": "Min samples per leaf",
             "help": "Số mẫu tối thiểu mỗi lá. Chỉ có hiệu lực TRỰC TIẾP nếu tắt "
                     "'Tự động điều chỉnh' bên dưới — nếu bật, giá trị này chỉ là "
                     "sàn tối thiểu, có thể bị nâng lên cho series bán chậm.",
         },
         "auto_min_child_samples": {
-            # Mới (v5) — xem đề xuất "min_child_samples linh hoạt". Tự tính
-            # zero_ratio/mean_sales của CHÍNH series đang train, nâng
-            # min_child_samples cho series thưa để chống overfit nhiễu,
-            # giữ nguyên cho series bán đều.
-            #
-            # tunable=False (mới): loại khỏi không gian tìm kiếm Optuna.
-            # Đây là 1 quyết định CẤU TRÚC dựa trên heuristic đã kiểm chứng
-            # (không phải hyperparameter liên tục cần search), và để Optuna
-            # tự chọn True/False sẽ lãng phí trial: khi auto=True, giá trị
-            # min_child_samples (numeric) đang tune song song gần như bị
-            # ghi đè/vô nghĩa — tạo ra 1 chiều tìm kiếm dư thừa, không giúp
-            # thu hẹp phạm vi mà còn làm loãng ngân sách trial. Luôn dùng
-            # default=True khi tuning; user vẫn có thể tắt thủ công ở UI.
+            # v6: vẫn giữ cơ chế auto nhưng trong Global model, heuristic
+            # tính trên TOÀN BỘ dữ liệu store (trung bình zero_ratio/mean_sales
+            # của tất cả items) — phản ánh đặc tính chung của store.
             "type": "bool", "default": True, "tunable": False,
             "label": "Tự động điều chỉnh theo series",
             "help": "Series bán chậm/thưa tự nâng min_child_samples (chống học "
                     "thuộc lòng nhiễu). Series bán đều giữ nguyên giá trị bạn chọn.",
         },
         "tweedie_variance_power": {
-            # Default đổi 1.2 → 1.0 (v5): theo EDA, zero_sales_ratio ~68% —
-            # Poisson (1.0) thường nhạy hơn với sự kiện bán hàng đơn lẻ.
+            # v6: Optuna tự chọn Poisson vs Tweedie (xem tune_params.py
+            # _suggest_params_v6). UI vẫn cho chỉnh tay.
             "type": "float", "default": 1.0, "min": 1.0, "max": 1.9,
             "step": 0.1,
-            # tuning_range hẹp hơn UI: giá trị >1.5 hiếm khi tốt hơn cho
-            # retail count data theo tài liệu tham khảo M5, giữ UI rộng
-            # (1.0-1.9) chỉ để user thực nghiệm thủ công nếu muốn.
             "tuning_range": {"min": 1.0, "max": 1.5},
             "label": "Tweedie variance power",
             "help": "1.0=Poisson, nhạy với spike nhỏ (khuyến nghị mặc định cho M5 "
@@ -296,9 +308,6 @@ class LgbmForecaster(BaseForecaster):
         "subsample": {
             "type": "float", "default": 0.8, "min": 0.1, "max": 1.0,
             "step": 0.05,
-            # <0.5 hiếm khi có lợi với dữ liệu 1 series (~1900 rows, sau
-            # khi stack theo bucket có thể ít hàng hơn ở bucket xa) — dễ
-            # gây bất ổn định hơn là cải thiện tổng quát hóa.
             "tuning_range": {"min": 0.6, "max": 1.0},
             "label": "Row subsample",
             "help": "Tỷ lệ rows dùng cho mỗi cây",
@@ -319,10 +328,96 @@ class LgbmForecaster(BaseForecaster):
         self._buckets:   list[tuple[int, int]]          = []
         self._train:     pd.DataFrame     = pd.DataFrame()
         self._last_date: pd.Timestamp     = None
-        self._horizon:   int              = 14
+        self._horizon:   int              = 28
         self._full_df:   pd.DataFrame     = None  # inject từ bên ngoài trước fit()
         self._full_indexed: pd.DataFrame  = None  # cache — xem _ensure_full_df_index()
         self._snap_dates: pd.DatetimeIndex = None  # cache — xem _ensure_full_df_index()
+        self._is_global: bool             = False  # v6: True nếu load từ pretrained
+        self._global_feature_cols: list[str] = []  # v6: feature list từ metadata
+
+    # ------------------------------------------------------------------
+    # v6: Load pretrained model — dự báo tức thì, KHÔNG cần fit()
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def load_pretrained(cls, store_id: str) -> "LgbmForecaster":
+        """
+        Load model pretrained cho 1 store — dùng trong API serving (v6).
+        Model đã train offline bởi benchmark/train_store_models.py.
+        Trả về LgbmForecaster instance sẵn sàng predict (skip fit).
+
+        Raises FileNotFoundError nếu chưa train offline cho store này.
+        """
+        if not _LGBM_AVAILABLE:
+            raise ImportError("LightGBM chưa được cài đặt.")
+
+        metadata_path = PRETRAINED_DIR / "metadata.json"
+        if not metadata_path.exists():
+            raise FileNotFoundError(
+                f"Chưa có pretrained models. Chạy: python -m benchmark.train_store_models"
+            )
+
+        with open(metadata_path, "r", encoding="utf-8") as f:
+            metadata = json.load(f)
+
+        store_meta = metadata.get("stores", {}).get(store_id)
+        if not store_meta:
+            raise FileNotFoundError(
+                f"Chưa có pretrained model cho store '{store_id}'. "
+                f"Chạy: python -m benchmark.train_store_models"
+            )
+
+        instance = cls()
+        instance._is_global = True
+        instance._horizon = store_meta.get("horizon", 14)
+        instance._global_feature_cols = store_meta.get("feature_cols", GLOBAL_MODEL_FEATURE_COLS)
+
+        # Load từng bucket booster
+        for bucket_info in store_meta.get("buckets", []):
+            lo, hi = bucket_info["lo"], bucket_info["hi"]
+            model_path = PRETRAINED_DIR / bucket_info["file"]
+            if not model_path.exists():
+                raise FileNotFoundError(f"Model file không tồn tại: {model_path}")
+            booster = lgb.Booster(model_file=str(model_path))
+            instance._models[(lo, hi)] = booster
+
+        instance._buckets = list(instance._models.keys())
+        return instance
+
+    @staticmethod
+    def has_pretrained(store_id: str) -> bool:
+        """Kiểm tra store đã có pretrained model chưa (dùng bởi forecast.py
+        để quyết định load pretrained hay fallback về train local)."""
+        metadata_path = PRETRAINED_DIR / "metadata.json"
+        if not metadata_path.exists():
+            return False
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+            return store_id in metadata.get("stores", {})
+        except (json.JSONDecodeError, OSError):
+            return False
+
+    @staticmethod
+    def _extract_hierarchy(item_id: str) -> tuple[str, str]:
+        """Extract cat_id, dept_id từ item_id. Ví dụ:
+        'FOODS_3_246' → cat_id='FOODS', dept_id='FOODS_3'
+        'HOBBIES_1_140' → cat_id='HOBBIES', dept_id='HOBBIES_1'
+        """
+        parts = item_id.split("_")
+        cat_id = parts[0]                    # FOODS, HOBBIES, HOUSEHOLD
+        dept_id = f"{parts[0]}_{parts[1]}"   # FOODS_3, HOBBIES_1, etc.
+        return cat_id, dept_id
+
+    @staticmethod
+    def _add_hierarchy_cols(df: pd.DataFrame) -> pd.DataFrame:
+        """Thêm cột cat_id, dept_id từ item_id vào DataFrame."""
+        if "item_id" not in df.columns:
+            return df
+        parts = df["item_id"].str.split("_", expand=True)
+        df["cat_id"] = parts[0]
+        df["dept_id"] = parts[0] + "_" + parts[1]
+        return df
 
     # ------------------------------------------------------------------
     # Fit — direct-like: train 1 model riêng cho mỗi bucket horizon
@@ -336,22 +431,43 @@ class LgbmForecaster(BaseForecaster):
         # THẦM XOÁ MẤT nếu để lọt vào đó.
         bucket_overrides = params.pop("bucket_overrides", {}) or {}
         tune_bucket_only = params.pop("_tune_bucket_only", None)
+        global_mode      = params.pop("_global_mode", False)
 
         params = self.merge_params(params)
         params = self.validate_params(params)
 
         self._horizon   = params.pop("horizon", 14)
-        train            = train.sort_values("date").reset_index(drop=True).copy()
+        self._is_global = global_mode
+
+        if global_mode:
+            # ── v6 Global: train trên DataFrame GỘP nhiều series ──────────
+            train = train.sort_values(["item_id", "date"]).reset_index(drop=True).copy()
+        else:
+            train = train.sort_values("date").reset_index(drop=True).copy()
+
         self._last_date  = train["date"].max()
 
         # ── Feature engineered tính trực tiếp ở đây (xem changelog v5) ──────
-        train["lag1_max7_ratio"] = (
-            (train["lag_1"] / train["rolling_max_7"].clip(lower=_RATIO_EPS))
-            .clip(upper=_RATIO_CAP)
-            .fillna(0.0)
-        )
-        # snap NGÀY MAI — exogenous, biết trước, không leak (giống snap_yesterday)
-        train["is_day_before_snap"] = train["snap"].shift(-1).fillna(0).astype(int)
+        if global_mode:
+            # Global: tính lag1_max7_ratio THEO TỪNG series (groupby item_id)
+            train["lag1_max7_ratio"] = (
+                (train["lag_1"] / train["rolling_max_7"].clip(lower=_RATIO_EPS))
+                .clip(upper=_RATIO_CAP)
+                .fillna(0.0)
+            )
+            train["is_day_before_snap"] = (
+                train.groupby("item_id")["snap"].shift(-1).fillna(0).astype(int)
+            )
+            # Thêm categorical hierarchy
+            train = self._add_hierarchy_cols(train)
+        else:
+            train["lag1_max7_ratio"] = (
+                (train["lag_1"] / train["rolling_max_7"].clip(lower=_RATIO_EPS))
+                .clip(upper=_RATIO_CAP)
+                .fillna(0.0)
+            )
+            # snap NGÀY MAI — exogenous, biết trước, không leak (giống snap_yesterday)
+            train["is_day_before_snap"] = train["snap"].shift(-1).fillna(0).astype(int)
 
         self._train = train
 
@@ -374,11 +490,19 @@ class LgbmForecaster(BaseForecaster):
             merged = {**params, **bucket_overrides.get(label, {})}
             if merged.get("auto_min_child_samples", True):
                 mcs = self._resolve_min_child_samples(
-                    merged.get("min_child_samples", 5), train_sales_arr
+                    merged.get("min_child_samples", 20), train_sales_arr
                 )
             else:
-                mcs = merged.get("min_child_samples", 5)
+                mcs = merged.get("min_child_samples", 20)
             return merged, mcs
+
+        # ── Xác định feature cols dùng để train ─────────────────────────────
+        if global_mode:
+            feature_cols_for_train = GLOBAL_MODEL_FEATURE_COLS
+            cat_feature_names = GLOBAL_CATEGORICAL_COLS
+        else:
+            feature_cols_for_train = MODEL_FEATURE_COLS
+            cat_feature_names = []
 
         # ── Train 1 model riêng cho mỗi bucket (direct-like) ────────────────
         self._buckets = [tune_bucket_only] if tune_bucket_only else _make_horizon_buckets(self._horizon)
@@ -388,7 +512,9 @@ class LgbmForecaster(BaseForecaster):
             label = self.BUCKET_LABELS[idx] if idx < len(self.BUCKET_LABELS) else f"bucket{idx}"
             bucket_params, min_child_samples = _resolve_bucket_params(label)
 
-            X_bucket, y_bucket = self._build_bucket_training_set(train, lo, hi)
+            X_bucket, y_bucket = self._build_bucket_training_set(
+                train, lo, hi, feature_cols=feature_cols_for_train
+            )
             if X_bucket is None:
                 continue
 
@@ -406,7 +532,11 @@ class LgbmForecaster(BaseForecaster):
                 verbose                = -1,
                 n_jobs                 = -1,
             )
-            model.fit(X_bucket, y_bucket)
+            # v6: truyền categorical_feature cho Global model
+            fit_kwargs = {}
+            if cat_feature_names:
+                fit_kwargs["categorical_feature"] = cat_feature_names
+            model.fit(X_bucket, y_bucket, **fit_kwargs)
             self._models[(lo, hi)] = model
 
         if not self._models:
@@ -416,7 +546,8 @@ class LgbmForecaster(BaseForecaster):
             )
 
     def _build_bucket_training_set(
-        self, train: pd.DataFrame, lo: int, hi: int
+        self, train: pd.DataFrame, lo: int, hi: int,
+        feature_cols: list[str] | None = None,
     ) -> tuple[pd.DataFrame, pd.Series] | tuple[None, None]:
         """
         Direct-like training set cho 1 bucket [lo, hi]: với mỗi h trong
@@ -424,22 +555,56 @@ class LgbmForecaster(BaseForecaster):
         đúng feature tại thời điểm t (không đổi) + horizon_step = h. Gộp
         (concat) tất cả h trong bucket để train 1 model chung — model học
         được quan hệ giữa horizon_step và mức độ/decay của dự báo.
+
+        v6: `feature_cols` cho phép chọn GLOBAL_MODEL_FEATURE_COLS (có
+        item_id/dept_id/cat_id) hoặc MODEL_FEATURE_COLS (local, như cũ).
         """
+        if feature_cols is None:
+            feature_cols = MODEL_FEATURE_COLS
+
+        # Tách feature cols KHÔNG gồm horizon_step (thêm sau) và categorical
+        base_feat_cols = [c for c in feature_cols if c != HORIZON_STEP_COL]
+        cat_cols = [c for c in GLOBAL_CATEGORICAL_COLS if c in base_feat_cols]
+        num_cols = [c for c in base_feat_cols if c not in cat_cols]
+
+        is_global = self._is_global or any(c in base_feat_cols for c in GLOBAL_CATEGORICAL_COLS)
+
         X_parts, y_parts = [], []
-        for h in range(lo, hi + 1):
-            y_h = train["sales"].shift(-(h - 1))
-            valid = y_h.notna()
-            if valid.sum() == 0:
-                continue
-            X_h = train.loc[valid, FEATURE_COLS + ENGINEERED_FEATURE_COLS].copy()
-            X_h[HORIZON_STEP_COL] = h
-            X_parts.append(X_h)
-            y_parts.append(y_h[valid])
+
+        if is_global and "item_id" in train.columns:
+            # v6 Global: shift THEO TỪNG item_id để target không bị trộn giữa
+            # các series khác nhau trong cùng DataFrame gộp.
+            for h in range(lo, hi + 1):
+                y_h = train.groupby("item_id")["sales"].shift(-(h - 1))
+                valid = y_h.notna()
+                if valid.sum() == 0:
+                    continue
+                X_h = train.loc[valid, base_feat_cols].copy()
+                X_h[HORIZON_STEP_COL] = h
+                X_parts.append(X_h)
+                y_parts.append(y_h[valid])
+        else:
+            # Local (v5 compat): shift trên toàn bộ DataFrame (1 series)
+            for h in range(lo, hi + 1):
+                y_h = train["sales"].shift(-(h - 1))
+                valid = y_h.notna()
+                if valid.sum() == 0:
+                    continue
+                X_h = train.loc[valid, base_feat_cols].copy()
+                X_h[HORIZON_STEP_COL] = h
+                X_parts.append(X_h)
+                y_parts.append(y_h[valid])
 
         if not X_parts:
             return None, None
 
-        X_bucket = pd.concat(X_parts, ignore_index=True)[MODEL_FEATURE_COLS].fillna(0).astype("float32")
+        X_bucket = pd.concat(X_parts, ignore_index=True)[feature_cols]
+        # Convert numeric cols to float32, keep categoricals as-is
+        for col in X_bucket.columns:
+            if col in cat_cols:
+                X_bucket[col] = X_bucket[col].astype("category")
+            else:
+                X_bucket[col] = X_bucket[col].fillna(0).astype("float32")
         y_bucket = pd.concat(y_parts, ignore_index=True).fillna(0).astype("float32")
         return X_bucket, y_bucket
 
@@ -562,7 +727,74 @@ class LgbmForecaster(BaseForecaster):
             X   = pd.DataFrame([row])[MODEL_FEATURE_COLS].fillna(0).astype("float32")
             raw = max(0.0, float(model.predict(X)[0]))
 
-            results.append({"date": next_date.strftime("%Y-%m-%d"), "forecast": float(round(raw))})
+            # v6: BỎ round() — trả về raw float để giảm sai số RMSSE
+            results.append({"date": next_date.strftime("%Y-%m-%d"), "forecast": raw})
+
+        return pd.DataFrame(results)
+
+    def predict_series(
+        self, item_id: str, series_train: pd.DataFrame,
+        horizon: int, day_range: tuple[int, int] | None = None,
+    ) -> pd.DataFrame:
+        """
+        v6 Global: dự báo cho 1 item cụ thể bằng pretrained Store-Level model.
+        Khác với predict() (local, 1 series = toàn bộ train data), method này
+        cần item_id để:
+          1. Lọc đúng series trong train data để tính origin features
+          2. Thêm item_id/dept_id/cat_id vào feature vector cho Global model
+
+        series_train: DataFrame của ĐÚNG 1 series (đã filter theo item_id+store_id)
+        """
+        if not self._models:
+            raise RuntimeError("Model chưa được load. Gọi load_pretrained() trước.")
+
+        start_h, end_h = day_range if day_range else (1, horizon)
+
+        # Lưu tạm last_date và train cho series cụ thể
+        series_train = series_train.sort_values("date").reset_index(drop=True)
+        last_date = series_train["date"].max()
+
+        # Origin features tính từ series cụ thể (KHÔNG gộp)
+        origin_row = self._build_origin_sales_features(series_train)
+
+        # Hierarchy identifiers cho item này
+        cat_id, dept_id = self._extract_hierarchy(item_id)
+
+        results = []
+        for h in range(start_h, end_h + 1):
+            next_date = last_date + pd.Timedelta(days=h)
+
+            row = dict(origin_row)
+            row.update(self._build_calendar_price_row_for_series(next_date, series_train))
+            row[HORIZON_STEP_COL] = h
+
+            # Thêm categorical features
+            row["item_id"] = item_id
+            row["dept_id"] = dept_id
+            row["cat_id"]  = cat_id
+
+            model = self._model_for_step(h)
+
+            # Xây feature vector theo thứ tự đúng
+            feature_cols = self._global_feature_cols or GLOBAL_MODEL_FEATURE_COLS
+            X = pd.DataFrame([row])
+            for col in feature_cols:
+                if col not in X.columns:
+                    X[col] = 0
+            X = X[feature_cols]
+
+            # Convert categorical cols
+            for col in GLOBAL_CATEGORICAL_COLS:
+                if col in X.columns:
+                    X[col] = X[col].astype("category")
+
+            # Convert numeric cols
+            for col in X.columns:
+                if col not in GLOBAL_CATEGORICAL_COLS:
+                    X[col] = X[col].fillna(0).astype("float32")
+
+            raw = max(0.0, float(model.predict(X)[0]))
+            results.append({"date": next_date.strftime("%Y-%m-%d"), "forecast": raw})
 
         return pd.DataFrame(results)
 
@@ -574,6 +806,22 @@ class LgbmForecaster(BaseForecaster):
         # vì _make_horizon_buckets luôn phủ hết [1, self._horizon])
         last_bucket = max(self._models.keys(), key=lambda b: b[1])
         return self._models[last_bucket]
+
+    def _build_calendar_price_row_for_series(
+        self, next_date: pd.Timestamp, series_train: pd.DataFrame,
+    ) -> dict:
+        """
+        v6: Variant of _build_calendar_price_row dùng cho predict_series().
+        Tra cứu calendar/price từ _full_df (nếu có) HOẶC fallback từ
+        series_train (dữ liệu của 1 series). Logic giống _build_calendar_price_row
+        nhưng dùng series_train cho sell_price fallback thay vì self._train.
+        """
+        # Tạm gán self._train để _build_calendar_price_row dùng được
+        orig_train = self._train
+        self._train = series_train
+        result = self._build_calendar_price_row(next_date)
+        self._train = orig_train
+        return result
 
     # ------------------------------------------------------------------
     # Feature builders — PHẢI khớp 1-1 với m5-pipeline/src/features/*.py
@@ -608,6 +856,11 @@ class LgbmForecaster(BaseForecaster):
 
         row["days_since_last_sale"] = self._days_since_flag(sales_hist > 0)
         row["consecutive_zero"]     = self._run_length_zero(sales_hist)
+        
+        window56 = sales_hist[-56:] if len(sales_hist) >= 56 else sales_hist
+        median56 = float(np.median(window56)) if len(window56) else 0.0
+        mean56 = row.get("rolling_mean_56", 0.0)
+        row["ratio_mean_56"] = float(mean56 / median56) if median56 > 0 else 1.0
 
         # lag1_max7_ratio dùng lag_1 (đã biết) — KHÔNG dùng sales hiện tại
         # (xem changelog v5 về lý do sửa so với đề xuất gốc để tránh leak)

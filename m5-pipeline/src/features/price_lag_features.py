@@ -64,7 +64,7 @@ FINAL_COLUMNS = [
     "rolling_mean_3", "rolling_mean_7", "rolling_mean_14", "rolling_mean_28", "rolling_mean_56",
     "rolling_std_7", "rolling_std_28",
     "rolling_max_7", "rolling_min_7",
-    "days_since_last_sale", "consecutive_zero",
+    "days_since_last_sale", "consecutive_zero", "ratio_mean_56",
 ]
 
 
@@ -126,6 +126,13 @@ def add_price_lag_features(df: pd.DataFrame) -> pd.DataFrame:
         df[f"rolling_max_{w}"] = grp_hist.transform(lambda s, w=w: s.rolling(window=w).max())
         df[f"rolling_min_{w}"] = grp_hist.transform(lambda s, w=w: s.rolling(window=w).min())
 
+    rolling_median_56 = grp_hist.transform(lambda s: s.rolling(window=56).median())
+    df["ratio_mean_56"] = np.where(
+        rolling_median_56 > 0,
+        df["rolling_mean_56"] / rolling_median_56,
+        1.0
+    )
+
     # ---- Price features (sell_price là exogenous, biết trước) ----
     grp_price = df.groupby(GROUP_KEYS, sort=False)["sell_price"]
     price_shift1 = grp_price.shift(1)
@@ -168,7 +175,8 @@ def _finalize_dtypes(df: pd.DataFrame) -> pd.DataFrame:
       + [f"rolling_mean_{w}" for w in ROLLING_MEAN_WINDOWS] \
       + [f"rolling_std_{w}" for w in ROLLING_STD_WINDOWS] \
       + [f"rolling_max_{w}" for w in ROLLING_MINMAX_WINDOWS] \
-      + [f"rolling_min_{w}" for w in ROLLING_MINMAX_WINDOWS]
+      + [f"rolling_min_{w}" for w in ROLLING_MINMAX_WINDOWS] \
+      + ["ratio_mean_56"]
 
     for c in float_cols:
         df[c] = df[c].astype("float32")

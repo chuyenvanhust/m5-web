@@ -39,6 +39,7 @@ pnpm-debug.log*
 # Data
 # =========================
 *.csv
+models/pretrained/
 
 # =========================
 # IDE

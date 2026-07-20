@@ -150,6 +150,19 @@ class BenchmarkService:
         subprocess.Popen([sys.executable, script_path], env=custom_env, cwd=str(_BASE))
         return {"status": "success", "message": "Background sub-pipeline started successfully."}
 
+    def trigger_train_offline_lgbm(self):
+        script_path = str(_BASE / "benchmark" / "train_and_bench_lgbm.py")
+        subprocess.Popen([sys.executable, script_path], cwd=str(_BASE))
+        return {"status": "success", "message": "Bắt đầu train offline và benchmark cho LightGBM."}
+        
+    def trigger_arima_benchmark(self):
+        script_path = str(_BASE / "benchmark" / "run_benchmark.py")
+        custom_env = os.environ.copy()
+        custom_env["BENCHMARK_MODE"] = "QUICK"
+        custom_env["BENCHMARK_MODELS"] = "arima"
+        subprocess.Popen([sys.executable, script_path], env=custom_env, cwd=str(_BASE))
+        return {"status": "success", "message": "Bắt đầu benchmark cho ARIMA."}
+
     def trigger_storage_benchmark(self):
         subprocess.Popen(
             [sys.executable, "-m", "backend.services.storage_benchmark"],
