@@ -26,7 +26,7 @@ Cấu trúc:
     "note": "Không có tham số tunable ngoài horizon — dùng mặc định.",
     "tuned_at": "2026-07-18T10:00:00"
   },
-  "lstm": { ... }
+  "legacy": { ... }
 }
 """
 import json

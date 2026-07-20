@@ -103,7 +103,7 @@ def run_forecast(req: ForecastRequest):
                 )
 
         elif entry and entry.get("params"):
-            # ARIMA/LSTM (không có bucket) — 1 bộ tham số dùng chung, như cũ.
+            # ARIMA (không có bucket) — 1 bộ tham số dùng chung, như cũ.
             # best_params.json KHÔNG chứa 'horizon' (tune_params.py loại trừ
             # nó khỏi không gian tìm kiếm) — giữ lại horizon user đã chọn.
             final_params = dict(entry["params"])
@@ -140,7 +140,7 @@ def run_forecast(req: ForecastRequest):
                 f"Dự báo tức thì bằng {model.MODEL_NAME}."
             )
         else:
-            # Các model khác (ARIMA, LSTM): Fit mới mỗi request (Local mode)
+            # Các model khác (ARIMA): Fit mới mỗi request (Local mode)
             model._full_df = full_df
             model.fit(train_df, final_params.copy())
             forecast_df = model.predict(horizon)

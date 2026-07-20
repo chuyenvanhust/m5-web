@@ -84,7 +84,7 @@ v6 (hiện tại) — GLOBAL ARCHITECTURE:
   - TWEEDIE/POISSON: Optuna tự chọn objective (poisson hoặc tweedie
     với variance_power tối ưu) thay vì cố định.
   - BACKWARD COMPAT: chế độ Local (train từng series khi request) vẫn
-    hoạt động cho ARIMA/LSTM và khi chưa có pretrained model.
+    hoạt động cho ARIMA và khi chưa có pretrained model.
 
 QUAN TRỌNG: nếu m5-pipeline đổi feature (thêm/bớt/đổi tên) trong
 FEATURE_COLS, phải cập nhật đồng bộ ở đây. Riêng 2 feature engineered
@@ -236,7 +236,7 @@ class LgbmForecaster(BaseForecaster):
     )
 
     # True: model hỗ trợ tuning riêng theo từng bucket horizon (xem
-    # benchmark/tune_params.py::tune_model_bucketed). ARIMA/LSTM không có
+    # benchmark/tune_params.py::tune_model_bucketed). ARIMA không có
     # khái niệm bucket nên giữ False (dùng tune_model() thường).
     SUPPORTS_HORIZON_BUCKETS = True
 

@@ -21,10 +21,15 @@ hiệu năng & độ chính xác theo đặc tả "Hướng 3".
        (benchmark/tune_params.py). Model chưa tune → tự fallback về DEFAULT_PARAMS.
    Cột "param_mode" được ghi vào CSV để biết run nào dùng chế độ nào.
 
+4. Benchmark GIỜ CHỈ CHẤM ĐIỂM TRÊN FOLD 4 (hold-out). tune_params.py chỉ
+   tune trên fold 1, 2, 3 — fold 4 không bao giờ lọt vào tuning, nên dùng
+   fold 4 để benchmark cho kết quả không bị leakage (không đo trên đúng dữ
+   liệu đã dùng để chọn tham số).
+
 Chạy:
-    BENCHMARK_MODE=QUICK python -m benchmark.run_benchmark   # 2 series × 1 fold
-    BENCHMARK_MODE=FULL  python -m benchmark.run_benchmark   # 100 series × 8 folds
-    BENCHMARK_PARAM_MODE=optimal python -m benchmark.run_benchmark  # dùng tham số đã tune
+    BENCHMARK_MODE=QUICK python -m benchmark.run_benchmark   # 2 series × fold 4
+    BENCHMARK_MODE=FULL  python -m benchmark.run_benchmark   # 100 series × fold 4
+    BENCHMARK_PARAM_MODE=optimal python -m benchmark.run_benchmark  # dùng tham số đã tune (trên fold 1,2,3)
 
 Output: benchmark/results/benchmark_results.csv
 """
@@ -43,10 +48,10 @@ from backend.services.data_service import get_data_service
 from backend.services.metrics_service import compute_point_metrics
 from backend.services.tuning_service import load_best_entry_for_model
 from backend.models.arima_model import ArimaForecaster
-from backend.models.lstm_model  import LstmForecaster
+
 from backend.models.lgbm_model  import LgbmForecaster
 
-MODEL_CLASSES = [ArimaForecaster, LgbmForecaster, LstmForecaster]
+MODEL_CLASSES = [ArimaForecaster, LgbmForecaster]
 
 
 def _eta(elapsed_sec: float, done: int, total: int) -> str:
@@ -125,8 +130,16 @@ def run_pipeline():
     with open(folds_path, "r", encoding="utf-8") as f:
         folds_list = json.load(f)
 
-    if mode == "QUICK":
-        folds_list = folds_list[:1]
+    # CHỈ chấm điểm benchmark trên fold 4 — đây là fold HOLD-OUT, không hề
+    # được dùng trong Optuna tuning (benchmark/tune_params.py chỉ tune trên
+    # fold 1, 2, 3 — xem _load_folds() ở đó). Nhờ tách biệt này, kết quả
+    # benchmark (đặc biệt ở BENCHMARK_PARAM_MODE=optimal) phản ánh đúng khả
+    # năng tổng quát hoá của bộ tham số đã tune, tránh data leakage (tune
+    # và chấm điểm trên cùng dữ liệu).
+    folds_list = [f for f in folds_list if f.get("fold", f.get("fold_id")) == 4]
+    if not folds_list:
+        print("❌ Không tìm thấy fold 4 trong folds.json — không thể benchmark.")
+        return
 
     n_series = len(series_pool)
     n_folds  = len(folds_list)

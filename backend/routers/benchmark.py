@@ -1,7 +1,7 @@
 """
 Router: /api/benchmark — kết quả & điều khiển Automation Testing.
 
-- /results, /summary       : kết quả benchmark model (ARIMA vs LightGBM vs LSTM)
+- /results, /summary       : kết quả benchmark model (ARIMA vs LightGBM)
                               /summary nay có thêm cột "wrmsse" nếu benchmark_results.csv
                               đã được sinh bởi bản run_benchmark.py mới (có cột rmsse/weight).
 - /run                     : kích hoạt automation test chạy nền (CLI script).

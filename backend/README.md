@@ -1,6 +1,6 @@
 # M5 Web — Backend (FastAPI)
 
-API server cho M5 Forecasting web app. Đọc `sales_clean.parquet` từ `m5-pipeline` qua **DuckDB**, chạy 3 model dự báo (ARIMA / LightGBM / LSTM), và cung cấp API benchmark để so sánh hiệu năng + độ chính xác giữa các model.
+API server cho M5 Forecasting web app. Đọc `sales_clean.parquet` từ `m5-pipeline` qua **DuckDB**, chạy 2 model dự báo (ARIMA / LightGBM), và cung cấp API benchmark để so sánh hiệu năng + độ chính xác giữa các model.
 
 ---
 
@@ -52,8 +52,7 @@ backend/
 │   ├── base.py                    # BaseForecaster + fit_with_profiling()
 │   ├── registry.py                # Auto-discover *_model.py
 │   ├── arima_model.py             # Statistical baseline (statsmodels)
-│   ├── lgbm_model.py              # Gradient boosting (LightGBM)
-│   └── lstm_model.py              # Deep Learning (Keras LSTM)
+│   └── lgbm_model.py              # Gradient boosting (LightGBM)
 │
 └── services/
     ├── data_service.py            # Query qua DuckDB — interface ổn định
@@ -66,15 +65,14 @@ backend/
 
 ---
 
-## 3 Model đã tích hợp
+## 2 Model đã tích hợp
 
 | Model | File | Loại | Đặc điểm |
 |-------|------|------|----------|
 | ARIMA | `arima_model.py` | Statistical | Không cần feature ngoài, chỉ dùng chuỗi sales. Có fallback order (1,1,1) nếu order phức tạp không converge |
-| LightGBM | `lgbm_model.py` | Gradient Boosting | Recursive forecast, dùng đủ 11 features (calendar + lag + rolling) |
-| LSTM | `lstm_model.py` | Deep Learning | Sliding window (lookback), Keras Sequential, train chậm nhất nhưng bắt pattern phi tuyến |
+| LightGBM | `lgbm_model.py` | Gradient Boosting | Dự báo trực tiếp theo bucket horizon với feature calendar + lag + rolling |
 
-Cả 3 đều implement `fit_with_profiling()` và `predict_with_profiling()` — tự động đo **train_time_sec, cpu_user_sec, cpu_system_sec, memory_delta_mb** không cần code thêm gì.
+Cả 2 đều implement `fit_with_profiling()` và `predict_with_profiling()` — tự động đo **train_time_sec, cpu_user_sec, cpu_system_sec, memory_delta_mb** không cần code thêm gì.
 
 ---
 
@@ -175,9 +173,6 @@ Không cần sửa file nào khác — `registry.py` tự discover, UI tự rend
 
 **`ImportError: tensorflow` / `statsmodels` / `lightgbm`**
 → `pip install -r requirements.txt`
-
-**LSTM lỗi "Series quá ngắn"**
-→ Giảm `lookback` trong params hoặc chọn series có nhiều hơn `lookback` ngày data
 
 **ARIMA chạy rất lâu hoặc không converge**
 → Đã có fallback tự động về order (1,1,1). Nếu vẫn lỗi, kiểm tra series có toàn giá trị 0 không

@@ -25,7 +25,7 @@ class BenchmarkService:
 
         # FIX (khóa chống chạy đồng thời): trước đây trigger_tuning() luôn
         # subprocess.Popen() vô điều kiện — nếu người dùng bấm nút tune 2
-        # lần (vd 3 nút riêng cho arima/lgbm/lstm ở frontend) thì 2 tiến
+        # lần (vd 2 nút riêng cho arima/lgbm ở frontend) thì 2 tiến
         # trình Python chạy SONG SONG, tranh CPU với nhau VÀ có thể cùng
         # ghi đè benchmark/results/best_params.json (race condition — tiến
         # trình xong sau có thể ghi đè mất kết quả của tiến trình xong
@@ -117,7 +117,7 @@ class BenchmarkService:
     def get_tuning_status(self) -> dict:
         """
         Trạng thái tuning hiện tại — frontend poll endpoint này để biết có
-        nên khoá 3 nút (arima/lgbm/lstm) hay không, và tiến trình nào đang
+        nên khoá 2 nút (arima/lgbm) hay không, và tiến trình nào đang
         chạy (nếu người dùng reload trang giữa chừng vẫn thấy đúng trạng
         thái, vì state lưu ở service — không mất khi refresh trang, chỉ mất
         khi RESTART backend).
@@ -191,8 +191,8 @@ class BenchmarkService:
 
         FIX: từ chối chạy nếu đã có 1 tiến trình tuning khác đang chạy
         (xem is_tuning_running()) — trả lỗi rõ ràng thay vì âm thầm bắn
-        thêm 1 tiến trình song song (vd người dùng bấm liên tiếp cả 3 nút
-        arima/lgbm/lstm ở frontend)."""
+        thêm 1 tiến trình song song (vd người dùng bấm liên tiếp cả 2 nút
+        arima/lgbm ở frontend)."""
         if self.is_tuning_running():
             running_models = (self._tuning_meta or {}).get("models") or "tất cả model"
             raise RuntimeError(
@@ -212,7 +212,7 @@ class BenchmarkService:
         proc = subprocess.Popen([sys.executable, script_path], env=custom_env, cwd=str(_BASE))
         self._tuning_proc = proc
         self._tuning_meta = {
-            "models":     models or ["arima", "lgbm", "lstm"],
+            "models":     models or ["arima", "lgbm"],
             "n_trials":   n_trials,
             "n_series":   n_series,
             "n_folds":    n_folds,

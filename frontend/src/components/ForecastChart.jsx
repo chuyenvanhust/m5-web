@@ -237,7 +237,7 @@ export default function ForecastChart({ data }) {
 // ── Feature importance panel — mức độ quan trọng + mô tả chức năng feature ──────
 function FeatureImportancePanel({ featureImportance }) {
   const overall = featureImportance?.overall
-  if (!overall?.length) return null   // model không hỗ trợ (vd ARIMA/LSTM) → ẩn hẳn
+  if (!overall?.length) return null   // model không hỗ trợ (vd ARIMA) → ẩn hẳn
 
   const byBucket = featureImportance?.by_bucket ?? {}
   const bucketKeys = Object.keys(byBucket)

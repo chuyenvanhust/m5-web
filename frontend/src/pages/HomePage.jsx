@@ -60,7 +60,7 @@ export default function HomePage() {
           </h1>
           <p className="text-gray-400 text-sm leading-relaxed max-w-3xl">
             Đánh giá hiệu năng và độ chính xác của các thuật toán dự báo chuỗi thời gian
-            (ARIMA, LightGBM, LSTM) trên nền tảng dữ liệu bán lẻ quy mô lớn — dataset
+            (ARIMA, LightGBM) trên nền tảng dữ liệu bán lẻ quy mô lớn — dataset
             M5 Forecasting (Walmart, Kaggle), ~59 triệu dòng, 30.490 series.
           </p>
         </div>
@@ -71,7 +71,7 @@ export default function HomePage() {
             value={dateRange ? `${dateRange.start} → ${dateRange.end}` : '...'} color="blue" />
           <StatCard icon={Database} label="Số sản phẩm (item_id)" value={itemCount} color="emerald" />
           <StatCard icon={Database} label="Số cửa hàng (store_id)" value={storeCount} color="amber" />
-          <StatCard icon={Cpu} label="Models" value="3 (ARIMA / LGBM / LSTM)" color="purple" />
+          <StatCard icon={Cpu} label="Models" value="2 (ARIMA / LightGBM)" color="purple" />
         </div>
 
         {/* Feature navigation */}
@@ -83,7 +83,7 @@ export default function HomePage() {
             <FeatureCard
               to="/forecast" icon={LineChart} color="blue"
               title="Dự báo theo series"
-              desc="Chọn 1 cặp item_id/store_id, chạy ARIMA / LightGBM / LSTM, xem chart và so sánh actual vs forecast."
+              desc="Chọn 1 cặp item_id/store_id, chạy ARIMA / LightGBM, xem chart và so sánh actual vs forecast."
             />
             <FeatureCard
               to="/benchmark" icon={BarChart3} color="indigo"
@@ -106,8 +106,8 @@ export default function HomePage() {
           <ul className="text-gray-400 text-sm space-y-2 leading-relaxed list-disc list-inside">
             <li>
               <span className="text-gray-300">Khoa học máy tính:</span> so sánh không chỉ accuracy
-              mà cả thời gian huấn luyện và tài nguyên CPU/RAM của ARIMA (thống kê) so với LSTM
-              (Deep Learning) và LightGBM (gradient boosting).
+              mà cả thời gian huấn luyện và tài nguyên CPU/RAM của ARIMA (thống kê) so với LightGBM
+              (gradient boosting).
             </li>
             <li>
               <span className="text-gray-300">Dữ liệu:</span> ETL pipeline xử lý dataset M5 (Walmart,
@@ -116,7 +116,7 @@ export default function HomePage() {
             </li>
             <li>
               <span className="text-gray-300">Phần mềm:</span> script automation testing tự động chạy
-              cả 3 model trên 100 series × 8 fold walk-forward, kết quả hiển thị tại trang Benchmark.
+              cả 2 model trên 100 series × 8 fold walk-forward, kết quả hiển thị tại trang Benchmark.
             </li>
           </ul>
         </div>

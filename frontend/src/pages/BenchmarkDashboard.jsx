@@ -183,8 +183,6 @@ function BestParamsTable({ bestParams }) {
   return (
     <div className="flex flex-col gap-3">
       {entries.map(([modelId, entry]) => {
-        // Hide LSTM if it exists in historical data
-        if (modelId === 'lstm') return null;
         return entry.mode === "per_bucket"
           ? <BucketParamsCard key={modelId} modelId={modelId} entry={entry} />
           : <FlatParamsCard   key={modelId} modelId={modelId} entry={entry} />
@@ -426,7 +424,7 @@ export default function BenchmarkDashboard() {
         <h3 className="text-gray-300 font-semibold mb-3">Kết quả Benchmark gần nhất</h3>
         {loading
           ? <p className="text-gray-500 text-sm">⏳ Đang tải kết quả...</p>
-          : <ModelSummaryTable rows={summary.filter(r => r.model !== 'LSTM')} />
+          : <ModelSummaryTable rows={summary} />
         }
       </div>
 

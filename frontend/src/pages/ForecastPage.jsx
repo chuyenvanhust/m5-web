@@ -84,7 +84,7 @@ function LoadingState({ modelName }) {
                       rounded-full animate-spin" />
       <p className="text-gray-300 font-medium">Đang chạy {modelName}...</p>
       <p className="text-gray-500 text-sm">
-        Một số model (LSTM, ARIMA) có thể mất 5–30 giây tùy độ dài chuỗi
+        Một số model có thể mất 5–30 giây tùy độ dài chuỗi
       </p>
     </div>
   )
@@ -224,7 +224,7 @@ function ParamModeToggle({ mode, onChange, optimalMeta, optimalLoading, isPretra
             </p>
           )}
 
-          {/* Model KHÔNG có bucket (ARIMA/LSTM) — 1 bộ tham số dùng chung */}
+          {/* Model KHÔNG có bucket (ARIMA) — 1 bộ tham số dùng chung */}
           {!optimalLoading && !isBucketed && optimalMeta && optimalMeta.wrmsse != null && (
             <>
               <p className="text-emerald-400 font-medium">

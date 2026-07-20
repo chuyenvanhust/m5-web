@@ -27,22 +27,31 @@ Sau khi chạy xong, người dùng có thể:
   - Chạy lại benchmark có so sánh: BENCHMARK_PARAM_MODE=optimal python -m
     benchmark.run_benchmark (xem run_benchmark.py).
 
+=== Fold dùng cho tuning vs. benchmark ===
+folds.json có 4 fold walk-forward. Tuning (script này) LUÔN CHỈ dùng fold
+1, 2, 3 — cả 3 bucket near/mid/far đều tune trên ĐÚNG cùng 3 fold này (xem
+`_load_folds`). Fold 4 KHÔNG bao giờ được tuning nhìn thấy — nó được giữ
+lại làm tập hold-out, chỉ dùng để CHẤM ĐIỂM cuối cùng ở
+benchmark/run_benchmark.py (mặc định BENCHMARK chỉ chạy trên fold 4). Nhờ
+vậy điểm benchmark phản ánh đúng khả năng tổng quát hoá của bộ tham số đã
+tune, không bị "lộ đề".
+
+Không còn tham số nào cần nhập khi chạy — mặc định CỐ ĐỊNH: 50 trials/model
+(hoặc 50 trials/bucket với LightGBM), 100 series (toàn bộ selected_series.csv),
+fold 1, 2, 3.
+
 Chạy:
     python -m benchmark.tune_params
-        # mặc định: tune cả 3 model, 20 trials/bucket (lgbm) hoặc 20
-        # trials (arima/lstm), 10 series, 2 folds
+        # tune cả 3 model, 50 trials, 100 series, fold 1,2,3 (mặc định, cố định)
 
     TUNE_MODELS=lgbm python -m benchmark.tune_params
-        # chỉ tune 1 model (models cách nhau bởi dấu phẩy)
-
-    TUNE_N_TRIALS=50 TUNE_N_SERIES=20 TUNE_N_FOLDS=3 python -m benchmark.tune_params
+        # chỉ tune 1 model (models cách nhau bởi dấu phẩy) — vẫn dùng
+        # đúng 50 trials / 100 series / fold 1,2,3 như trên
 
 Lưu ý về thời gian chạy: với LightGBM, tổng số lần fit+predict ~
-3 (bucket) × n_trials × n_series × n_folds — GẤP 3 lần so với tune 1 bộ
+3 (bucket) × 50 trials × 100 series × 3 folds — GẤP 3 lần so với tune 1 bộ
 tham số chung, NHƯNG mỗi lần fit chỉ train 1 bucket (nhanh hơn train cả 3
-bucket cùng lúc), nên tổng thời gian tăng ít hơn 3 lần trong thực tế. Nên
-bắt đầu với bộ nhỏ (5-10 series, 2 folds, 15-20 trials/bucket) để có kết
-quả trong vài chục phút, rồi tăng dần nếu cần chính xác hơn.
+bucket cùng lúc), nên tổng thời gian tăng ít hơn 3 lần trong thực tế.
 
 Model không có tham số tunable (vd ARIMA — chỉ có "horizon" trong
 DEFAULT_PARAMS) sẽ được ghi nhận với params={} và bỏ qua Optuna, KHÔNG báo lỗi.
@@ -120,14 +129,22 @@ def _load_series_pool(n_series: int, seed: int = DEFAULT_SEED) -> pd.DataFrame:
 
 def _load_folds(n_folds: int) -> list[dict]:
     """
-    Đọc folds.json (8 fold walk-forward, xem báo cáo pipeline mục 3.5).
+    Đọc folds.json (4 fold walk-forward, xem báo cáo pipeline mục 3.5) và
+    LUÔN LẤY CÁC FOLD ĐẦU TIÊN — fold 1, 2, 3 (KHÔNG rải đều/không đụng tới
+    fold 4).
 
-    QUAN TRỌNG: rải đều các fold ĐƯỢC CHỌN theo thời gian (dùng
-    np.linspace trên chỉ số fold) thay vì luôn lấy `folds[:n_folds]`.
-    Lấy tuần tự từ đầu nghĩa là n_folds=2 sẽ LUÔN LUÔN là Fold 1–2
-    (2016-03-01 → 2016-03-28) — bỏ qua hoàn toàn biến động ở các fold sau
-    (Fold 5–8, tháng 4–6, gần giai đoạn back-to-school theo EDA). Rải đều
-    giúp bộ tham số tối ưu không bị "học vẹt" theo đúng 1 giai đoạn hẹp.
+    QUAN TRỌNG — tách biệt tuning vs. benchmark: fold 4 (fold cuối cùng,
+    giai đoạn gần đây nhất) được CỐ Ý giữ lại làm tập HOLD-OUT, KHÔNG bao
+    giờ được dùng trong Optuna tuning (tune_params.py) — chỉ dùng để CHẤM
+    ĐIỂM cuối cùng ở benchmark/run_benchmark.py. Nếu tuning cũng "nhìn
+    thấy" fold 4 thì bộ tham số tối ưu sẽ được chọn dựa trên đúng dữ liệu
+    dùng để đánh giá nó sau này (data leakage) → benchmark trên fold 4 mất
+    ý nghĩa vì không còn independent.
+
+    Trước đây hàm này rải đều (np.linspace) fold được chọn qua TOÀN BỘ 4
+    fold — nghĩa là n_folds=3 sẽ chọn fold {1, 2, 4}, vô tình dùng luôn cả
+    fold hold-out để tuning. Nay đơn giản là lấy `folds[:n_folds]`, đảm bảo
+    n_folds=3 luôn là {fold 1, fold 2, fold 3}.
     """
     path = _BASE / "config" / "folds.json"
     if not path.exists():
@@ -138,76 +155,22 @@ def _load_folds(n_folds: int) -> list[dict]:
     with open(path, "r", encoding="utf-8") as f:
         folds = json.load(f)
 
-    if n_folds >= len(folds):
-        return folds
-
-    # Chỉ số rải đều từ fold đầu đến fold cuối (bao gồm cả 2 đầu mút)
-    raw_indices = np.linspace(0, len(folds) - 1, n_folds)
-    indices = sorted(set(int(round(i)) for i in raw_indices))
-
-    # np.round có thể gây trùng chỉ số (làm tròn về cùng 1 fold) khi
-    # n_folds gần bằng len(folds) — bổ sung tuần tự cho đủ n_folds
-    i = 0
-    while len(indices) < n_folds and i < len(folds):
-        if i not in indices:
-            indices.append(i)
-        i += 1
-
-    indices = sorted(indices)[:n_folds]
-    return [folds[i] for i in indices]
+    # Không bao giờ vượt quá fold 3 (fold 4 dành riêng cho benchmark hold-out)
+    max_tunable = max(0, len(folds) - 1)
+    n_folds = min(n_folds, max_tunable)
+    return folds[:n_folds]
 
 
-def _load_fold_pairs(n_pairs: int) -> list[dict]:
-    """
-    Ghép các fold LIÊN TIẾP (fold[i], fold[i+1]) thành 1 "extended fold" 28
-    ngày test — CẦN THIẾT để đánh giá bucket "far" (15-28): mỗi fold gốc
-    trong folds.json CHỈ CÓ ĐÚNG 14 NGÀY test (xem báo cáo pipeline mục 3.5
-    — "test window dịch 14 ngày mỗi fold"), không đủ dài để đánh giá dự báo
-    tới tận ngày thứ 28. Ghép 2 fold liền kề (test_end của fold trước = 1
-    ngày trước test_start của fold sau) cho ra đúng 28 ngày test liên tục,
-    với train_end GIỮ NGUYÊN là train_end của fold ĐẦU (gốc dự báo không đổi).
-
-    Rải đều các cặp được chọn theo thời gian (giống _load_folds), thay vì
-    luôn lấy các cặp đầu tiên.
-    """
-    path = _BASE / "config" / "folds.json"
-    if not path.exists():
-        path = _BASE / "m5-pipeline" / "config" / "folds.json"
-    if not path.exists():
-        raise FileNotFoundError("Không tìm thấy folds.json")
-
-    with open(path, "r", encoding="utf-8") as f:
-        folds = json.load(f)
-
-    pairs = []
-    for i in range(len(folds) - 1):
-        a, b = folds[i], folds[i + 1]
-        a_end   = pd.Timestamp(a["test_end"])
-        b_start = pd.Timestamp(b["test_start"])
-        if (b_start - a_end).days == 1:   # thật sự liên tiếp, không có khoảng hở
-            pairs.append({
-                "fold":        f"{a.get('fold', a.get('fold_id'))}+{b.get('fold', b.get('fold_id'))}",
-                "train_start": a["train_start"],
-                "train_end":   a["train_end"],
-                "test_start":  a["test_start"],
-                "test_end":    b["test_end"],
-            })
-
-    if not pairs:
-        return []
-    if n_pairs >= len(pairs):
-        return pairs
-
-    raw_indices = np.linspace(0, len(pairs) - 1, n_pairs)
-    indices = sorted(set(int(round(i)) for i in raw_indices))
-    i = 0
-    while len(indices) < n_pairs and i < len(pairs):
-        if i not in indices:
-            indices.append(i)
-        i += 1
-
-    indices = sorted(indices)[:n_pairs]
-    return [pairs[i] for i in indices]
+# _load_fold_pairs() ĐÃ BỊ LOẠI BỎ.
+#
+# Lý do: hàm này từng ghép 2 fold liên tiếp lại vì mỗi fold trong
+# folds.json CHỈ CÓ 14 NGÀY test — không đủ dài để đánh giá bucket "far"
+# (ngày 15-28). Cấu hình folds.json HIỆN TẠI mỗi fold đã có ĐỦ 28 NGÀY
+# test (vd fold 1: 2016-03-01 → 2016-03-28), nên bucket "far" giờ dùng
+# ĐÚNG CÙNG một tập fold {1, 2, 3} với near/mid (xem `_load_folds`), không
+# còn cần ghép fold nữa. Việc ghép fold trước đây còn có rủi ro kéo cả fold
+# 4 (hold-out) vào tuning khi n_folds lớn — bỏ hẳn để tuning far/near/mid
+# LUÔN đồng nhất trên đúng fold 1, 2, 3.
 
 
 # ── Optuna search space từ DEFAULT_PARAMS của model ─────────────────────────
@@ -327,9 +290,10 @@ def _evaluate_bucket_params(
     KHÔNG train 2 bucket còn lại (tiết kiệm thời gian đáng kể so với train
     cả 3 bucket chỉ để lấy điểm của 1 bucket).
 
-    y_true lấy đúng slice ngày [lo,hi] (1-indexed) trong test_data — với
-    bucket "far", `folds` truyền vào phải là fold ĐÃ GHÉP (xem
-    `_load_fold_pairs`) vì 1 fold gốc chỉ có 14 ngày, không đủ tới ngày 28.
+    y_true lấy đúng slice ngày [lo,hi] (1-indexed) trong test_data. Mỗi fold
+    trong folds.json đã có đủ 28 ngày test nên `folds` truyền vào cho bucket
+    "far" là CÙNG một danh sách fold {1,2,3} dùng cho near/mid (không cần
+    ghép fold nữa).
     """
     rmsse_by_key: dict = {}
     weight_by_key: dict = {}
@@ -419,8 +383,7 @@ def _evaluate_global_params(
 
         try:
             forecaster = model_cls()
-            # Full df gộp không cần thiết vì _global_mode tự lo hierarchy, nhưng có thể truyền rỗng
-            forecaster._full_df = pd.DataFrame() 
+            
             
             run_params = {
                 **params, 
@@ -436,6 +399,9 @@ def _evaluate_global_params(
             for (item_id, store_id), (train_data, test_data) in test_dfs.items():
                 key = (item_id, store_id, fold_id)
                 weight_by_key[key] = fold_weights.get((item_id, store_id), 0.0)
+
+                forecaster._full_df = full_dfs[(item_id, store_id)]
+                forecaster._full_indexed = None
                 
                 preds = forecaster.predict_series(item_id, train_data, hi, day_range=(lo, hi))
 
@@ -602,8 +568,12 @@ def tune_model_bucketed(
     vào nhiễu xa gốc dự báo), nên không có lý do gì bắt chúng dùng chung
     n_estimators/learning_rate/...
 
-    Bucket "far" (15-28) cần fold ĐÃ GHÉP 2 fold liên tiếp (mỗi fold gốc
-    chỉ có 14 ngày test — xem `_load_fold_pairs`).
+    QUAN TRỌNG: cả 3 bucket (near/mid/far) đều tune trên ĐÚNG CÙNG 1 danh
+    sách fold — fold 1, 2, 3 (xem `_load_folds`) — KHÔNG còn dùng fold ghép
+    riêng cho "far" nữa. Mỗi fold trong folds.json đã có đủ 28 ngày test
+    nên "far" (15-28) tính được trực tiếp từ fold gốc, đồng nhất hoàn toàn
+    với near/mid. Fold 4 KHÔNG bao giờ được đưa vào tuning (dành riêng để
+    chấm điểm benchmark, xem run_benchmark.py).
 
     Thời gian ước tính ~ 3 × n_trials × n_series × n_folds × (thời gian fit
     1 bucket — THƯỜNG NHANH HƠN fit cả 3 bucket cùng lúc, vì mỗi trial giờ
@@ -623,13 +593,11 @@ def tune_model_bucketed(
 
     db = get_data_service()
     series_pool = _load_series_pool(n_series, seed=seed)
-    folds       = _load_folds(n_folds)
-    fold_pairs  = _load_fold_pairs(n_folds)
+    folds       = _load_folds(n_folds)   # LUÔN fold {1,2,3} — dùng chung cho cả near/mid/far
 
     picked_pairs_str = ", ".join(f"{r.item_id}/{r.store_id}" for r in series_pool.itertuples())
     print(f"       Series đã chọn: {picked_pairs_str}")
-    print(f"       Fold (near/mid): {[f.get('fold', f.get('fold_id')) for f in folds]}")
-    print(f"       Fold-pair (far): {[f['fold'] for f in fold_pairs]}")
+    print(f"       Fold (near/mid/far): {[f.get('fold', f.get('fold_id')) for f in folds]}")
 
     full_dfs = {}
     for _, row in series_pool.iterrows():
@@ -644,14 +612,14 @@ def tune_model_bucketed(
 
     pairs = list(full_dfs.keys())
     weight_by_fold = {}
-    for fold in folds + fold_pairs:
+    for fold in folds:
         fold_id = fold.get("fold", fold.get("fold_id"))
         weight_by_fold[fold_id] = db.get_series_weights_batch(pairs, fold["train_end"])
 
     bucket_overrides = {}
     for idx, (lo, hi) in enumerate(TUNE_BUCKET_DEFS):
         label = bucket_labels[idx] if idx < len(bucket_labels) else f"bucket{idx}"
-        use_folds = fold_pairs if label == "far" else folds
+        use_folds = folds   # near/mid/far đều dùng ĐÚNG cùng fold {1,2,3}
 
         if not use_folds:
             print(f"   ⚠️  Bucket '{label}' ({lo}-{hi}): không đủ fold hợp lệ, bỏ qua.")
@@ -702,21 +670,25 @@ def tune_model_bucketed(
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 def run_tuning():
+    # Cấu hình tuning CỐ ĐỊNH — không cần/không đọc tham số nhập vào nữa:
+    #   - 50 trials Optuna / model (hoặc / bucket với LightGBM)
+    #   - 100 series (toàn bộ selected_series.csv)
+    #   - fold 1, 2, 3 (fold 4 luôn được GIỮ LẠI làm hold-out để chấm điểm
+    #     ở benchmark/run_benchmark.py — KHÔNG bao giờ lọt vào tuning)
     models_env = os.getenv("TUNE_MODELS", "")
     model_ids = (
         [m.strip() for m in models_env.split(",") if m.strip()]
         or list(MODEL_REGISTRY.keys())
     )
 
-   
-    n_trials = 30
+    n_trials = 50
     n_series = 100
-    n_folds  = 4
-    seed     = int(os.getenv("TUNE_SEED", str(DEFAULT_SEED)))
+    n_folds  = 3   # -> luôn map sang fold {1, 2, 3}, xem _load_folds()
+    seed     = DEFAULT_SEED
 
     print(f"🏁 Bắt đầu Optuna tuning cho models: {model_ids} "
-          f"(n_trials={n_trials}, n_series={n_series} [random seed={seed}], "
-          f"n_folds={n_folds} [rải đều])")
+          f"(n_trials={n_trials}, n_series={n_series} [seed={seed}], "
+          f"fold=1,2,3 — fold 4 dành riêng cho benchmark hold-out)")
 
     for model_id in model_ids:
         if model_id not in MODEL_REGISTRY:

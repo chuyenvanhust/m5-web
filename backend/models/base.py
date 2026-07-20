@@ -10,7 +10,7 @@ BaseForecaster — abstract class cho tất cả models dự báo.
 → Registry tự discover, UI tự render form params.
 
 Hỗ trợ profiling (CPU/RAM/thời gian) qua fit_with_profiling() —
-dùng cho benchmark so sánh model (ARIMA vs LightGBM vs LSTM).
+dùng cho benchmark so sánh model (ARIMA vs LightGBM).
 """
 from abc import ABC, abstractmethod
 from typing import Any
@@ -56,8 +56,8 @@ class BaseForecaster(ABC):
         train  : DataFrame từ DataService.get_series() — đã có đủ các cột
                  do m5-pipeline sinh ra (40 cột kể từ bản mở rộng feature:
                  lag/rolling/price/calendar/SNAP). Từng model chỉ dùng
-                 tập con cột phù hợp (xem FEATURE_COLS / EXOG_COLS /
-                 LSTM_FEATURES trong file model tương ứng).
+                 tập con cột phù hợp (xem FEATURE_COLS / EXOG_COLS
+                 trong file model tương ứng).
         params : dict params từ user, đã merge với DEFAULT_PARAMS
         """
 
@@ -161,7 +161,7 @@ class BaseForecaster(ABC):
     def predict_with_profiling(self, horizon: int) -> tuple[pd.DataFrame, dict]:
         """
         Wrapper quanh predict() — đo thời gian predict riêng biệt với fit.
-        Một số model (LSTM) có inference time đáng kể cần đo riêng.
+        Một số model có inference time đáng kể cần đo riêng.
         """
         t0 = time.perf_counter()
         result = self.predict(horizon)
