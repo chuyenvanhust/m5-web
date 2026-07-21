@@ -161,18 +161,6 @@ def _load_folds(n_folds: int) -> list[dict]:
     return folds[:n_folds]
 
 
-# _load_fold_pairs() ĐÃ BỊ LOẠI BỎ.
-#
-# Lý do: hàm này từng ghép 2 fold liên tiếp lại vì mỗi fold trong
-# folds.json CHỈ CÓ 14 NGÀY test — không đủ dài để đánh giá bucket "far"
-# (ngày 15-28). Cấu hình folds.json HIỆN TẠI mỗi fold đã có ĐỦ 28 NGÀY
-# test (vd fold 1: 2016-03-01 → 2016-03-28), nên bucket "far" giờ dùng
-# ĐÚNG CÙNG một tập fold {1, 2, 3} với near/mid (xem `_load_folds`), không
-# còn cần ghép fold nữa. Việc ghép fold trước đây còn có rủi ro kéo cả fold
-# 4 (hold-out) vào tuning khi n_folds lớn — bỏ hẳn để tuning far/near/mid
-# LUÔN đồng nhất trên đúng fold 1, 2, 3.
-
-
 # ── Optuna search space từ DEFAULT_PARAMS của model ─────────────────────────
 
 def _suggest_params(trial: optuna.Trial, schema: dict) -> dict:
@@ -203,9 +191,7 @@ def _suggest_params(trial: optuna.Trial, schema: dict) -> dict:
             params[key] = trial.suggest_categorical(key, meta.get("options", []))
         elif ptype == "bool":
             params[key] = trial.suggest_categorical(key, [True, False])
-        # type khác (nếu có trong tương lai) — bỏ qua, dùng default của model
         
-    # v6: Tweedie/Poisson auto-select cho LightGBM
     if "tweedie_variance_power" in schema:
         obj_type = trial.suggest_categorical("objective", ["poisson", "tweedie"])
         if obj_type == "tweedie":
@@ -275,80 +261,20 @@ def _evaluate_params(
     return weighted_rmsse(rmsse_by_key, weight_by_key)
 
 
-def _evaluate_bucket_params(
-    model_cls,
-    params: dict,
-    lo: int,
-    hi: int,
-    full_dfs: dict,
-    folds: list[dict],
-    weight_by_fold: dict,
-) -> Optional[float]:
-    """
-    Giống `_evaluate_params` nhưng CHỈ train/đánh giá ĐÚNG 1 bucket (lo,hi)
-    — dùng `_tune_bucket_only` + `day_range` (xem lgbm_model.py) để model
-    KHÔNG train 2 bucket còn lại (tiết kiệm thời gian đáng kể so với train
-    cả 3 bucket chỉ để lấy điểm của 1 bucket).
-
-    y_true lấy đúng slice ngày [lo,hi] (1-indexed) trong test_data. Mỗi fold
-    trong folds.json đã có đủ 28 ngày test nên `folds` truyền vào cho bucket
-    "far" là CÙNG một danh sách fold {1,2,3} dùng cho near/mid (không cần
-    ghép fold nữa).
-    """
-    rmsse_by_key: dict = {}
-    weight_by_key: dict = {}
-
-    for fold in folds:
-        fold_id = fold.get("fold", fold.get("fold_id"))
-        fold_weights = weight_by_fold.get(fold_id, {})
-
-        for (item_id, store_id), full_df in full_dfs.items():
-            train_data = full_df[
-                (full_df["date_str"] >= fold["train_start"]) &
-                (full_df["date_str"] <= fold["train_end"])
-            ].copy()
-            test_data = full_df[
-                (full_df["date_str"] >= fold["test_start"]) &
-                (full_df["date_str"] <= fold["test_end"])
-            ].copy()
-
-            if train_data.empty or len(test_data) < hi:
-                continue   # test window không đủ dài để đánh giá tới ngày `hi`
-
-            key = (item_id, store_id, fold_id)
-            weight_by_key[key] = fold_weights.get((item_id, store_id), 0.0)
-
-            try:
-                forecaster = model_cls()
-                forecaster._full_df = full_df
-                run_params = {**params, "horizon": hi, "_tune_bucket_only": (lo, hi)}
-                forecaster.fit(train_data, run_params)
-                preds = forecaster.predict(hi, day_range=(lo, hi))
-
-                y_true = test_data["sales"].iloc[lo - 1: hi].tolist()
-                y_pred = preds["forecast"].tolist()
-                train_sales = train_data["sales"].fillna(0).tolist()
-                metrics = compute_point_metrics(y_true, y_pred, train_series=train_sales)
-                rmsse_by_key[key] = metrics.get("rmsse")
-            except Exception:
-                rmsse_by_key[key] = None
-
-    return weighted_rmsse(rmsse_by_key, weight_by_key)
-
-
 def _evaluate_global_params(
     model_cls,
     params: dict,
     lo: int,
     hi: int,
     full_dfs: dict,
+    pre_indexed_cache: dict,
     folds: list[dict],
     weight_by_fold: dict,
 ) -> Optional[float]:
     """
     v6 Global Mini: Đánh giá params trên dữ liệu GỘP của tất cả series trong `full_dfs`.
     Chỉ gọi `model.fit()` ĐÚNG 1 LẦN cho mỗi fold trên Dataframe gộp.
-    Sau đó dự báo và tính WRMSSE cho TỪNG series.
+    Sau đó dự báo và tính WRMSSE cho TỪNG series sử dụng pre_indexed_cache tối ưu.
     """
     rmsse_by_key: dict = {}
     weight_by_key: dict = {}
@@ -357,7 +283,6 @@ def _evaluate_global_params(
         fold_id = fold.get("fold", fold.get("fold_id"))
         fold_weights = weight_by_fold.get(fold_id, {})
 
-        # Gộp toàn bộ train_data của tất cả series
         train_parts = []
         test_dfs = {}
         for (item_id, store_id), full_df in full_dfs.items():
@@ -384,7 +309,6 @@ def _evaluate_global_params(
         try:
             forecaster = model_cls()
             
-            
             run_params = {
                 **params, 
                 "horizon": hi, 
@@ -394,14 +318,17 @@ def _evaluate_global_params(
             
             # Fit 1 LẦN DUY NHẤT trên dữ liệu gộp
             forecaster.fit(global_train_df, run_params)
-
+            print(f"      [Fold {fold_id}] Fit xong, bắt đầu predict 100 series...")
             # Dự báo và tính điểm cho từng series
             for (item_id, store_id), (train_data, test_data) in test_dfs.items():
                 key = (item_id, store_id, fold_id)
                 weight_by_key[key] = fold_weights.get((item_id, store_id), 0.0)
 
-                forecaster._full_df = full_dfs[(item_id, store_id)]
-                forecaster._full_indexed = None
+                # Tiêm trực tiếp index và snap_dates đã cache riêng cho series này
+                series_bundle = pre_indexed_cache[(item_id, store_id)]
+                forecaster._full_df = series_bundle["df"]
+                forecaster._full_indexed = series_bundle["indexed"]
+                forecaster._snap_dates = series_bundle["snap_dates"]
                 
                 preds = forecaster.predict_series(item_id, train_data, hi, day_range=(lo, hi))
 
@@ -412,7 +339,6 @@ def _evaluate_global_params(
                 rmsse_by_key[key] = metrics.get("rmsse")
                 
         except Exception as e:
-            # Lỗi train model → đánh dấu fail cho tất cả series trong fold này
             print(f"Lỗi fold {fold_id}: {e}")
             for (item_id, store_id) in test_dfs.keys():
                 key = (item_id, store_id, fold_id)
@@ -436,17 +362,9 @@ def tune_model(
 
     print(f"\n🔧 Tuning {model_cls.MODEL_NAME} ({model_id}) — "
           f"{len(tunable)} tham số tunable, {n_trials} trials, "
-          f"{n_series} series (random, seed={seed}) × {n_folds} folds (rải đều)")
+          f"{n_series} series (random, seed={seed}) × {n_folds} folds")
 
     if not tunable:
-        # FIX: trước đây trả về wrmsse=None ngay lập tức — khiến model này
-        # (vd ARIMA) KHÔNG THỂ so sánh được với LightGBM/LSTM trong
-        # best_params.json (không biết ARIMA "đạt chuẩn" hay chưa). Không có
-        # tham số để Optuna tune KHÔNG có nghĩa là không đo được WRMSSE —
-        # vẫn chạy 1 lượt _evaluate_params() với DEFAULT_PARAMS (params={})
-        # trên đúng series/fold pool để có 1 con số WRMSSE baseline, dùng
-        # _evaluate_params() (đường dẫn CHUNG với các model khác) để đảm
-        # bảo công thức tính giống hệt nhau.
         db = get_data_service()
         series_pool = _load_series_pool(n_series, seed=seed)
         folds = _load_folds(n_folds)
@@ -476,9 +394,7 @@ def tune_model(
             "n_folds":  len(folds),
             "seed":     seed,
             "fold_ids": picked_fold_ids,
-            "note":     "Không có tham số tunable ngoài 'horizon' — WRMSSE đo bằng "
-                        "DEFAULT_PARAMS (không qua Optuna) để vẫn so sánh được với "
-                        "các model khác.",
+            "note":     "Không có tham số tunable ngoài 'horizon' — WRMSSE đo bằng DEFAULT_PARAMS.",
             "tuned_at": datetime.datetime.now().isoformat(timespec="seconds"),
         }
         save_best_params(model_id, entry)
@@ -490,14 +406,11 @@ def tune_model(
     series_pool = _load_series_pool(n_series, seed=seed)
     folds = _load_folds(n_folds)
 
-    # Log rõ series/fold nào được chọn — dễ kiểm tra tính đại diện (vd còn
-    # thiếu hẳn 1 category hay chỉ tập trung 1 giai đoạn thời gian hẹp)
     picked_pairs_str = ", ".join(f"{r.item_id}/{r.store_id}" for r in series_pool.itertuples())
     picked_fold_ids   = [f.get("fold", f.get("fold_id")) for f in folds]
-    print(f"       Series đã chọn: {picked_pairs_str}")
-    print(f"       Fold đã chọn:   {picked_fold_ids}")
+    print(f"      Series đã chọn: {picked_pairs_str}")
+    print(f"      Fold đã chọn:   {picked_fold_ids}")
 
-    # ── Cache dữ liệu 1 lần cho tất cả trials (KHÔNG đọc lại DuckDB mỗi trial) ──
     full_dfs = {}
     for _, row in series_pool.iterrows():
         df = db.get_series(row["item_id"], row["store_id"])
@@ -533,8 +446,8 @@ def tune_model(
     if not study.best_trials:
         print(f"   ❌ {model_id}: mọi trial đều lỗi, không tìm được tham số.")
         entry = {"params": {}, "wrmsse": None, "n_trials": len(study.trials),
-                  "note": "Tất cả trials đều lỗi/pruned.",
-                  "tuned_at": datetime.datetime.now().isoformat(timespec="seconds")}
+                 "note": "Tất cả trials đều lỗi/pruned.",
+                 "tuned_at": datetime.datetime.now().isoformat(timespec="seconds")}
         save_best_params(model_id, entry)
         return entry
 
@@ -544,7 +457,7 @@ def tune_model(
         "n_trials": len(study.trials),
         "n_series": len(full_dfs),
         "n_folds":  len(folds),
-        "seed":     seed,          # để tái lập đúng tập series đã sample
+        "seed":     seed,
         "fold_ids": picked_fold_ids,
         "tuned_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
@@ -562,22 +475,7 @@ def tune_model_bucketed(
 ) -> dict:
     """
     Tune RIÊNG 1 bộ tham số cho MỖI bucket horizon (near/mid/far — xem
-    LgbmForecaster.BUCKET_LABELS), thay vì 1 bộ tham số DÙNG CHUNG cho cả 3
-    như `tune_model()`. Mỗi bucket có 1 Optuna study ĐỘC LẬP — near cần
-    nhạy với spike gần gốc, far cần tổng quát hoá tốt hơn (tránh overfit
-    vào nhiễu xa gốc dự báo), nên không có lý do gì bắt chúng dùng chung
-    n_estimators/learning_rate/...
-
-    QUAN TRỌNG: cả 3 bucket (near/mid/far) đều tune trên ĐÚNG CÙNG 1 danh
-    sách fold — fold 1, 2, 3 (xem `_load_folds`) — KHÔNG còn dùng fold ghép
-    riêng cho "far" nữa. Mỗi fold trong folds.json đã có đủ 28 ngày test
-    nên "far" (15-28) tính được trực tiếp từ fold gốc, đồng nhất hoàn toàn
-    với near/mid. Fold 4 KHÔNG bao giờ được đưa vào tuning (dành riêng để
-    chấm điểm benchmark, xem run_benchmark.py).
-
-    Thời gian ước tính ~ 3 × n_trials × n_series × n_folds × (thời gian fit
-    1 bucket — THƯỜNG NHANH HƠN fit cả 3 bucket cùng lúc, vì mỗi trial giờ
-    chỉ train 1 LGBMRegressor thay vì 2-3).
+    LgbmForecaster.BUCKET_LABELS), thay vì 1 bộ tham số DÙNG CHUNG cho cả 3.
     """
     model_cls = MODEL_REGISTRY[model_id]
     schema = model_cls.DEFAULT_PARAMS
@@ -593,18 +491,30 @@ def tune_model_bucketed(
 
     db = get_data_service()
     series_pool = _load_series_pool(n_series, seed=seed)
-    folds       = _load_folds(n_folds)   # LUÔN fold {1,2,3} — dùng chung cho cả near/mid/far
+    folds       = _load_folds(n_folds)
 
     picked_pairs_str = ", ".join(f"{r.item_id}/{r.store_id}" for r in series_pool.itertuples())
-    print(f"       Series đã chọn: {picked_pairs_str}")
-    print(f"       Fold (near/mid/far): {[f.get('fold', f.get('fold_id')) for f in folds]}")
+    print(f"      Series đã chọn: {picked_pairs_str}")
+    print(f"      Fold (near/mid/far): {[f.get('fold', f.get('fold_id')) for f in folds]}")
 
     full_dfs = {}
+    pre_indexed_cache = {}
     for _, row in series_pool.iterrows():
-        df = db.get_series(row["item_id"], row["store_id"])
+        item_id, store_id = row["item_id"], row["store_id"]
+        df = db.get_series(item_id, store_id)
         if not df.empty:
             df["date_str"] = df["date"].dt.strftime("%Y-%m-%d")
-            full_dfs[(row["item_id"], row["store_id"])] = df
+            full_dfs[(item_id, store_id)] = df
+            
+            # Pre-index và chuẩn bị DatetimeIndex đã sort sẵn cho Binary Search
+            indexed_df = df.set_index("date").sort_index()
+            snap_dates = pd.DatetimeIndex(df[df["snap"] == 1]["date"]).sort_values()
+            
+            pre_indexed_cache[(item_id, store_id)] = {
+                "df": df,
+                "indexed": indexed_df,
+                "snap_dates": snap_dates
+            }
 
     if not full_dfs:
         print(f"   ❌ {model_id}: không có dữ liệu cho series_pool, bỏ qua.")
@@ -619,7 +529,7 @@ def tune_model_bucketed(
     bucket_overrides = {}
     for idx, (lo, hi) in enumerate(TUNE_BUCKET_DEFS):
         label = bucket_labels[idx] if idx < len(bucket_labels) else f"bucket{idx}"
-        use_folds = folds   # near/mid/far đều dùng ĐÚNG cùng fold {1,2,3}
+        use_folds = folds
 
         if not use_folds:
             print(f"   ⚠️  Bucket '{label}' ({lo}-{hi}): không đủ fold hợp lệ, bỏ qua.")
@@ -627,7 +537,7 @@ def tune_model_bucketed(
 
         def objective(trial: optuna.Trial, _lo=lo, _hi=hi, _folds=use_folds) -> float:
             params = _suggest_params(trial, tunable)
-            score = _evaluate_global_params(model_cls, params, _lo, _hi, full_dfs, _folds, weight_by_fold)
+            score = _evaluate_global_params(model_cls, params, _lo, _hi, full_dfs, pre_indexed_cache, _folds, weight_by_fold)
             if score is None:
                 raise optuna.TrialPruned()
             return score
@@ -656,7 +566,7 @@ def tune_model_bucketed(
               f"với params = {bucket_overrides[label]['params']}")
 
     entry = {
-        "mode":             "per_bucket",   # đánh dấu để forecast.py biết cách đọc
+        "mode":             "per_bucket",
         "bucket_overrides": bucket_overrides,
         "n_series":         len(full_dfs),
         "n_folds":          len(folds),
@@ -670,11 +580,6 @@ def tune_model_bucketed(
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 def run_tuning():
-    # Cấu hình tuning CỐ ĐỊNH — không cần/không đọc tham số nhập vào nữa:
-    #   - 50 trials Optuna / model (hoặc / bucket với LightGBM)
-    #   - 100 series (toàn bộ selected_series.csv)
-    #   - fold 1, 2, 3 (fold 4 luôn được GIỮ LẠI làm hold-out để chấm điểm
-    #     ở benchmark/run_benchmark.py — KHÔNG bao giờ lọt vào tuning)
     models_env = os.getenv("TUNE_MODELS", "")
     model_ids = (
         [m.strip() for m in models_env.split(",") if m.strip()]
@@ -683,7 +588,7 @@ def run_tuning():
 
     n_trials = 50
     n_series = 100
-    n_folds  = 3   # -> luôn map sang fold {1, 2, 3}, xem _load_folds()
+    n_folds  = 3
     seed     = DEFAULT_SEED
 
     print(f"🏁 Bắt đầu Optuna tuning cho models: {model_ids} "
@@ -697,11 +602,8 @@ def run_tuning():
         model_cls = MODEL_REGISTRY[model_id]
         try:
             if getattr(model_cls, "SUPPORTS_HORIZON_BUCKETS", False):
-                # LightGBM (direct-like, 3 bucket) — tune RIÊNG mỗi bucket
-                # thay vì 1 bộ tham số dùng chung cho cả 3 (xem changelog).
                 tune_model_bucketed(model_id, n_trials, n_series, n_folds, seed=seed)
             else:
-                # ARIMA/LSTM — không có khái niệm bucket, tune như cũ.
                 tune_model(model_id, n_trials, n_series, n_folds, seed=seed)
         except Exception as e:
             print(f"❌ Lỗi khi tune '{model_id}': {e}")
