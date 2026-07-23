@@ -1,0 +1,59 @@
+{
+  "lgbm": {
+    "mode": "per_bucket",
+    "bucket_overrides": {
+      "near": {
+        "params": {
+          "n_estimators": 587,
+          "learning_rate": 0.04,
+          "num_leaves": 624,
+          "max_depth": 4,
+          "min_child_samples": 2273,
+          "tweedie_variance_power": 1.3,
+          "subsample": 0.7,
+          "colsample_bytree": 0.75,
+          "objective": "tweedie"
+        },
+        "wrmsse": 0.8694,
+        "n_trials": 50,
+        "range": "1-7"
+      },
+      "mid": {
+        "params": {
+          "n_estimators": 1138,
+          "learning_rate": 0.043000000000000003,
+          "num_leaves": 1807,
+          "max_depth": 4,
+          "min_child_samples": 882,
+          "tweedie_variance_power": 1.0,
+          "subsample": 0.75,
+          "colsample_bytree": 0.65,
+          "objective": "tweedie"
+        },
+        "wrmsse": 0.8802,
+        "n_trials": 50,
+        "range": "8-14"
+      },
+      "far": {
+        "params": {
+          "n_estimators": 1329,
+          "learning_rate": 0.074,
+          "num_leaves": 1002,
+          "max_depth": 5,
+          "min_child_samples": 2475,
+          "tweedie_variance_power": 1.1,
+          "subsample": 0.95,
+          "colsample_bytree": 0.8,
+          "objective": "poisson"
+        },
+        "wrmsse": 0.9146,
+        "n_trials": 50,
+        "range": "15-28"
+      }
+    },
+    "n_series": 100,
+    "n_folds": 3,
+    "seed": 42,
+    "tuned_at": "2026-07-21T05:32:44"
+  }
+}

@@ -1,0 +1,30 @@
+[
+    {
+        "fold": 1,
+        "train_start": "2011-01-29",
+        "train_end": "2016-02-29",
+        "test_start": "2016-03-01",
+        "test_end": "2016-03-28"
+    },
+    {
+        "fold": 2,
+        "train_start": "2011-01-29",
+        "train_end": "2016-03-28",
+        "test_start": "2016-03-29",
+        "test_end": "2016-04-25"
+    },
+    {
+        "fold": 3,
+        "train_start": "2011-01-29",
+        "train_end": "2016-04-25",
+        "test_start": "2016-04-26",
+        "test_end": "2016-05-23"
+    },
+    {
+        "fold": 4,
+        "train_start": "2011-01-29",
+        "train_end": "2016-05-23",
+        "test_start": "2016-05-24",
+        "test_end": "2016-06-19"
+    }
+]

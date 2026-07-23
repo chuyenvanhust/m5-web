@@ -1,0 +1,20 @@
+{
+    "public": {
+        "start": "2011-01-29",
+        "end": "2016-04-24",
+        "end_day": 1913
+    },
+    "validation": {
+        "start": "2016-04-25",
+        "end": "2016-05-22",
+        "start_day": 1914,
+        "end_day": 1941
+    },
+    "private": {
+        "start": "2016-05-23",
+        "end": "2016-06-19",
+        "start_day": 1942,
+        "end_day": 1969
+    },
+    "horizon": 28
+}
